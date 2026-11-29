@@ -24,4 +24,11 @@ test('les limites REC et les mentions à valider sont explicites',()=>{
   assert.match(home,/locataires/);
   assert.match(privacy,/À compléter avant publication/);
   assert.match(privacy,/durées de conservation/);
+  assert.match(home,/Publication non autorisée à ce stade/);
+  assert.match(privacy,/90 jours/);
+  assert.match(privacy,/180 jours/);
+  assert.match(privacy,/application technique non confirmée/);
+  const terms=readFileSync(new URL('conditions.html',root),'utf8');
+  assert.match(terms,/Version préparatoire, non publiée/);
+  assert.match(terms,/n'exécutent aucune synchronisation/);
 });
