@@ -8,14 +8,14 @@ on:
         description: Opération REC autorisée
         default: inspect
         required: true
-        options: [inspect, install, deploy, restore]
+        options: [inspect, compare, install, deploy, restore]
       gateway_transport:
         type: boolean
         description: Après autorisation distincte uniquement — transport signé REC (point HTTP joignable, données protégées), conserver le déploiement existant
         default: false
       source_sha:
         type: string
-        description: SHA complet approuvé (install/deploy uniquement)
+        description: SHA complet approuvé (install/deploy uniquement ; compare utilise le commit du workflow)
         required: false
       expected_head_sha256:
         type: string
@@ -97,6 +97,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.workflow_sha }}
+          fetch-depth: ${{ inputs.operation == 'compare' && '0' || '1' }}
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -111,7 +112,7 @@ jobs:
           REC_AUTOMATION_ENABLED: ${{ vars.REC_AUTOMATION_ENABLED }}
           REC_MUTATIONS_ENABLED: ${{ vars.REC_MUTATIONS_ENABLED }}
           REC_OPERATION: ${{ inputs.operation }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA: ${{ inputs.operation == 'compare' && github.workflow_sha || inputs.source_sha }}
           REC_GATEWAY_TRANSPORT: ${{ inputs.gateway_transport }}
           REC_EXPECTED_BUNDLE_HASH: ${{ needs.prepare.outputs.content_hash }}
           REC_SCRIPT_ID: ${{ secrets.REC_SCRIPT_ID }}
