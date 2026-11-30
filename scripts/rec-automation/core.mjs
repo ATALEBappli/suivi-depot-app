@@ -4,15 +4,24 @@ import {TARGET,Refusal,requireThat,digest,isHash,isTag,canonical,contentOf,conte
   privateManifest,candidateOf,checkIdentity,checkFile,checkDeployment,deploymentState} from './validation.mjs';
 
 // Aucune I/O native : toutes les opérations Google passent par les interfaces injectées.
+// Ne jamais exposer l'URL, le corps Google ou les identifiants : uniquement un label fixe.
+async function readStage(stage,operation) {
+  try {return await operation();}
+  catch(error) {
+    if(error instanceof Refusal && ['GOOGLE_READ_FAILED','GOOGLE_READ_INTERRUPTED'].includes(error.code))
+      throw new Refusal(error.code+'_'+stage);
+    throw error;
+  }
+}
 export async function inspect({api,policy}) {
-  const identity=await api.identity();checkIdentity(identity,policy);
-  const project=await api.project();
+  const identity=await readStage('IDENTITY',()=>api.identity());checkIdentity(identity,policy);
+  const project=await readStage('SCRIPT_PROJECT',()=>api.project());
   requireThat(project?.scriptId===policy.scriptId && project.title===policy.pins.title && !project.parentId,'WRONG_PROJECT');
   const allowed=[policy.ownerEmail,policy.email];
-  checkFile(await api.fileMetadata(policy.scriptId),{owner:policy.ownerEmail,allowed,editor:policy.email,mime:'application/vnd.google-apps.script'});
-  checkFile(await api.fileMetadata(policy.sheetId),{owner:policy.ownerEmail,allowed,editor:policy.email,mime:'application/vnd.google-apps.spreadsheet'});
-  const raw=await api.getContent();requireThat(raw.scriptId===policy.scriptId,'WRONG_CONTENT_TARGET');
-  const content=contentOf(raw),deployments=await api.deployments();
+  checkFile(await readStage('SCRIPT_FILE',()=>api.fileMetadata(policy.scriptId)),{owner:policy.ownerEmail,allowed,editor:policy.email,mime:'application/vnd.google-apps.script'});
+  checkFile(await readStage('SHEET_FILE',()=>api.fileMetadata(policy.sheetId)),{owner:policy.ownerEmail,allowed,editor:policy.email,mime:'application/vnd.google-apps.spreadsheet'});
+  const raw=await readStage('SCRIPT_CONTENT',()=>api.getContent());requireThat(raw.scriptId===policy.scriptId,'WRONG_CONTENT_TARGET');
+  const content=contentOf(raw),deployments=await readStage('SCRIPT_DEPLOYMENTS',()=>api.deployments());
   return {identity,content,headHash:contentHash(content),deployments,deploymentsState:deploymentState(deployments,policy,{inspect:true})};
 }
 function mutatingReview(request, state) {
@@ -59,7 +68,7 @@ function backupValue(saved,policy,expectedHash) {
 export async function operate({request,api,store,policy,now=()=>new Date().toISOString(),uuid=randomUUID}) {
   requireThat(['inspect','install','deploy','restore'].includes(request.operation),'INVALID_OPERATION');
   const state=await inspect({api,policy});
-  const pending=await store.pending();
+  const pending=request.operation==='inspect'?await readStage('PRIVATE_DRIVE',()=>store.pending()):await store.pending();
   if(request.operation==='inspect') {
     const result=summary(state,pending);
     if(pending.some(p=>p.value.tag===RECOVERY.tag))result.deploymentRecovery=await inspectPendingDeploy({api,store,policy,state,pending});
