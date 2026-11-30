@@ -4,6 +4,7 @@ import {Refusal,requireThat,digest,policyFromEnv,canonical} from './validation.m
 import {packageCommit} from './package.mjs';
 import {Google,PrivateDrive} from './google.mjs';
 import {operate} from './core.mjs';
+import {compareRecFiles} from './compare.mjs';
 import {publishOneRun} from './one-run.mjs';
 
 const mask=value=>process.stdout.write('::add-mask::'+String(value).replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A')+'\n');
@@ -14,8 +15,12 @@ function summary(result,env) {
 }
 export function executionGate(env) {
   requireThat(env.REC_AUTOMATION_ENABLED==='true','AUTOMATION_DISABLED');
-  requireThat(['inspect','install','deploy','restore'].includes(env.REC_OPERATION),'INVALID_OPERATION');
-  if(env.REC_OPERATION!=='inspect')requireThat(env.REC_MUTATIONS_ENABLED==='true','MUTATIONS_DISABLED');
+  requireThat(['inspect','compare','install','deploy','restore'].includes(env.REC_OPERATION),'INVALID_OPERATION');
+  if(!['inspect','compare'].includes(env.REC_OPERATION))requireThat(env.REC_MUTATIONS_ENABLED==='true','MUTATIONS_DISABLED');
+  if(env.REC_OPERATION==='compare') {
+    requireThat(env.REC_GATEWAY_TRANSPORT!=='true','COMPARE_GATEWAY_REFUSED');
+    requireThat(env.REC_RESTORE_DEPLOYMENT!=='true','COMPARE_RESTORE_REFUSED');
+  }
 }
 export async function main(args=process.argv.slice(2),env=process.env) {
   const [mode,file]=args;
@@ -38,10 +43,12 @@ export async function main(args=process.argv.slice(2),env=process.env) {
   let credentials;try{credentials=JSON.parse(env.REC_GOOGLE_OAUTH || '');}catch{throw new Refusal('INVALID_OAUTH_CONFIGURATION');}
   for(const key of ['REC_SCRIPT_ID','REC_SHEET_ID','REC_OWNER_EMAIL','REC_GOOGLE_EMAIL','REC_DEPLOYMENT_ID'])if(env[key])mask(env[key]);
   const operation=env.REC_OPERATION;
-  const candidate=(mode==='publish' || ['install','deploy'].includes(operation))?JSON.parse(readFileSync(file,'utf8')):undefined;
+  // compare prépare les cinq sources en mémoire depuis le commit épinglé, sans artefact contenant du code.
+  const candidate=operation==='compare' ? packageCommit(env.SOURCE_SHA) :
+    (mode==='publish' || ['install','deploy'].includes(operation))?JSON.parse(readFileSync(file,'utf8')):undefined;
   if(candidate) {
     requireThat(candidate.sourceSha===env.SOURCE_SHA,'SOURCE_SHA_MISMATCH');
-    requireThat(candidate.contentHash===env.REC_EXPECTED_BUNDLE_HASH,'BUNDLE_PROVENANCE_MISMATCH');
+    if(operation!=='compare')requireThat(candidate.contentHash===env.REC_EXPECTED_BUNDLE_HASH,'BUNDLE_PROVENANCE_MISMATCH');
   }
   requireThat(typeof env.GITHUB_RUN_ID==='string' && /^\d+$/.test(env.GITHUB_RUN_ID),'MISSING_RUN_ID');
   const api=new Google({policy,mask});await api.authenticate(credentials);
@@ -49,6 +56,10 @@ export async function main(args=process.argv.slice(2),env=process.env) {
     const result=await publishOneRun({candidate,api,store:new PrivateDrive(api),policy,
       runId:env.GITHUB_RUN_ID,auditConfirmed:env.REC_AUDIT_CONFIRMED==='true'});
     summary(result,env);return;
+  }
+  if(operation==='compare') {
+    // Le comparateur n'instancie jamais PrivateDrive ni aucun chemin d'écriture.
+    summary(await compareRecFiles({api,policy,candidate}),env);return;
   }
   const request={operation,candidate,requestTag:'gha-'+env.GITHUB_RUN_ID,
     auditConfirmed:env.REC_AUDIT_CONFIRMED==='true',expectedHeadHash:env.REC_EXPECTED_HEAD_HASH || '',
