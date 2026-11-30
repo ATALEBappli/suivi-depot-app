@@ -153,3 +153,31 @@ test('première installation depuis une baseline V8 sans webapp : sauvegarde et 
  const t=setup({head:c}),original=t.headHash(),result=await go(t,request(t));
  await go(t,request(t,'restore',{requestTag:'restore-baseline-001',candidate:undefined,backupTag:result.backupTag,backupHash:result.backupHash}));assert.equal(t.headHash(),original);
 });
+
+test('inspect précise la lecture Google refusée sans détails sensibles ni écriture',async()=>{
+ const stages=[
+  ['IDENTITY',t=>{t.api.identity=async()=>{throw new Refusal('GOOGLE_READ_FAILED');};}],
+  ['SCRIPT_PROJECT',t=>{t.api.project=async()=>{throw new Refusal('GOOGLE_READ_FAILED');};}],
+  ['SCRIPT_FILE',t=>{const old=t.api.fileMetadata;t.api.fileMetadata=async id=>{if(id===policy.scriptId)throw new Refusal('GOOGLE_READ_FAILED');return old(id);};}],
+  ['SHEET_FILE',t=>{const old=t.api.fileMetadata;t.api.fileMetadata=async id=>{if(id===policy.sheetId)throw new Refusal('GOOGLE_READ_FAILED');return old(id);};}],
+  ['SCRIPT_CONTENT',t=>{t.api.getContent=async()=>{throw new Refusal('GOOGLE_READ_FAILED');};}],
+  ['SCRIPT_DEPLOYMENTS',t=>{t.api.deployments=async()=>{throw new Refusal('GOOGLE_READ_FAILED');};}],
+  ['PRIVATE_DRIVE',t=>{t.store.pending=async()=>{throw new Refusal('GOOGLE_READ_FAILED');};}]
+ ];
+ for(const [stage,fail] of stages){
+  const t=setup();fail(t);
+  await assert.rejects(()=>go(t,{operation:'inspect'}),e=>{
+   assert.equal(e.code,'GOOGLE_READ_FAILED_'+stage);
+   assert.ok(!JSON.stringify(e).includes(policy.scriptId));
+   assert.ok(!JSON.stringify(e).includes(policy.email));
+   return true;
+  });
+  assert.deepEqual(t.writes,[]);assert.equal(t.records.size,0);
+ }
+});
+test('inspect conserve les interruptions et erreurs de permissions distinctes',async()=>{
+ const t=setup();t.api.identity=async()=>{throw new Refusal('GOOGLE_READ_INTERRUPTED');};
+ await refuses(()=>go(t,{operation:'inspect'}),'GOOGLE_READ_INTERRUPTED_IDENTITY');
+ const u=setup();u.api.identity=async()=>{throw new Refusal('WRONG_GOOGLE_ACCOUNT');};
+ await refuses(()=>go(u,{operation:'inspect'}),'WRONG_GOOGLE_ACCOUNT');
+});
