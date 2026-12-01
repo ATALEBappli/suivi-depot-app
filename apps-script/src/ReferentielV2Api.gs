@@ -172,7 +172,7 @@ function _recGateway_(body) {
       if(cache.get(nonceKey))throw Error('FORBIDDEN');cache.put(nonceKey,'1',300);
     } finally {lock.releaseLock();}
     verified=true;
-    const response=action==='rec.status'?{ok:true,environment:'REC',scriptHash,sheetHash,active:_v2Enabled_(),canWrite:_v2Enabled_() && user.role==='admin',testTransactionsEnabled:p.getProperty('REC_TEST_TRANSACTIONS')==='1'}:action==='rec.reference'?_recReference_():action.indexOf('finance.')===0?_recFinance_(request.request):action==='rec.testTransaction.list'?_recTestList_():action==='rec.testTransaction.create'?_recTestCreate_(request.request):v2Client(request.request);
+    const response=action==='rec.status'?{ok:true,environment:'REC',scriptHash,sheetHash,active:_v2Enabled_(),canWrite:_v2Enabled_() && user.role==='admin',testTransactionsEnabled:p.getProperty('REC_TEST_TRANSACTIONS')==='1'}:action==='rec.reference'?_recReference_():action.indexOf('finance.')===0?_recFinanceChecked_(request.request):action==='rec.testTransaction.list'?_recTestList_():action==='rec.testTransaction.create'?_recTestCreate_(request.request):v2Client(request.request);
     const payload=JSON.stringify({nonce:request.nonce,response});return _json_({payload,mac:_recMac_(payload,key)});
   }catch {
     if(verified){const payload=JSON.stringify({nonce:request.nonce,response:{ok:false,error:'REC_REQUEST_FAILED'}});return _json_({payload,mac:_recMac_(payload,key)});}
@@ -194,6 +194,32 @@ function _recFinanceState_(create){
 }
 // Source de migration immuable : jamais la projection V2, même après activation.
 function _recReference_(){return {ok:true,environment:'REC',units:_readLegacyConfigLogements_().map(u=>({num:String(u.num),type:u.type,locataire:u.locataire,loyer:u.loyer}))};}
+function _recFinanceRentals_(){
+ const legacy=()=>_recReference_().units.map(u=>({...u,num:String(u.num).padStart(2,'0')}));
+ if(!_v2Enabled_())return legacy();
+ const {state}=_v2Load_();
+ if(!state.logements.length)return legacy();
+ const projected=state.baux.flatMap(b=>{
+  const l=state.logements.find(l=>l.id===b.logementId);
+  const t=state.locataires.find(t=>t.id===b.locataireId);
+  if(!l || !t)return [];
+  return [{num:l.numero,type:l.type,etage:l.etage,locataire:[t.prenom,t.nom].filter(Boolean).join(' '),
+   bailId:b.id,actif:l.actif,arrivee:b.arrivee,depart:b.depart,caution:b.cautionPrevue,
+   loyers:state.loyers.filter(r=>r.bailId===b.id).sort((a,b)=>(b.effet || '').localeCompare(a.effet || ''))}];
+ });
+ const configured=new Set(state.logements.map(l=>l.numero));
+ return [...projected,...legacy().filter(u=>!configured.has(u.num))];
+}
+function _recFinanceInput_(input){
+ return JSON.stringify(Object.fromEntries(Object.keys(input).sort().map(key=>[key,input[key]])));
+}
+function _recFinanceChecked_(body){
+ try{return _recFinance_(body);}
+ catch(e){
+  const codes=['FORBIDDEN','INVALID_CATALOG','INVALID_FINANCE','INVALID_REFERENCE','INVALID_REQUEST','PREVIEW_CHANGED','STALE_REVISION','IDEMPOTENCY_CONFLICT','DUPLICATE_RENT','COMMIT_TOO_LARGE'];
+  return {ok:false,error:codes.includes(e.message)?e.message:'REC_REQUEST_FAILED'};
+ }
+}
 function _recFinance_(body){
  const write=['finance.write','finance.configure'].includes(body.action);
  if(write && (PropertiesService.getScriptProperties().getProperty('REC_FINANCE_ENABLED')!=='1' || !['admin','manager'].includes(_recVerifiedActor_.role)))throw Error('FORBIDDEN');
@@ -201,20 +227,39 @@ function _recFinance_(body){
  const lock=write?LockService.getScriptLock():null;if(lock)lock.waitLock(10000);
  try{
   const state=_recFinanceState_(false);
-  if(body.action==='finance.read')return {ok:true,environment:'REC',testOnly:true,revision:state.revision,activities:RecFinance.activities,categories:state.categories,transactions:state.transactions};
+  if(body.action==='finance.read')return {ok:true,environment:'REC',testOnly:true,revision:state.revision,activities:RecFinance.activities,categories:state.categories,defaultCategories:RecFinance.defaults,transactions:state.transactions,rentals:_recFinanceRentals_()};
   if(body.action==='finance.configure'){
    const event={kind:'catalog',categories:RecFinance.catalog(body.categories)};
    return _recFinanceAppend_(body,state,event);
   }
-  const transaction=RecFinance.transaction(body.transaction,state.categories,_recReference_().units);
+  const writing=body.action==='finance.write';
+  const existing=writing && state.rows.find(r=>r[0]===body.requestId);
+  const input=body.transaction && _recFinanceInput_(body.transaction);
+  // Un reçu existant reste utilisable même après évolution du catalogue ou du référentiel.
+  if(existing){
+   const prior=JSON.parse(existing[1]);
+   if(prior.kind==='transaction' && typeof prior.input==='string'){
+    if(prior.input!==input)throw Error('IDEMPOTENCY_CONFLICT');
+    return _recFinanceAppend_(body,state,prior);
+   }
+   if(prior.kind!=='transaction')throw Error('IDEMPOTENCY_CONFLICT');
+   // Compatibilité avec les écritures antérieures à la projection V2 des baux.
+   const transaction=RecFinance.transaction(body.transaction,state.categories,_recReference_().units);
+   return _recFinanceAppend_(body,state,{kind:'transaction',transaction});
+  }
+  const units=body.transaction?.activity==='depot' && ['loyer','caution'].includes(body.transaction.category)?_recFinanceRentals_():[];
+  const eligible=units.filter(u=>u.actif!==false || (body.transaction.category==='caution' && body.transaction.direction==='out'));
+  const transaction=RecFinance.transaction(body.transaction,state.categories,eligible);
+  if(transaction.category==='loyer' && state.transactions.some(t=>t.category==='loyer' &&
+   t.unit===transaction.unit && t.period===transaction.period && t.operationDate===transaction.operationDate &&
+   t.amount===transaction.amount && t.payment===transaction.payment && t.description===transaction.description && t.subcategory===transaction.subcategory &&
+   (t.bailId && transaction.bailId?t.bailId===transaction.bailId:t.tenant===transaction.tenant)))throw Error('DUPLICATE_RENT');
   const previewHash=_recHex_(JSON.stringify({revision:state.revision,transaction}));
   if(body.action==='finance.preview')return {ok:true,environment:'REC',testOnly:true,revision:state.revision,transaction,previewHash};
-  if(body.action!=='finance.write')throw Error('FORBIDDEN');
-  // Reprise idempotente même si le premier append a réussi avant interruption.
-  const event={kind:'transaction',transaction};const existing=state.rows.find(r=>r[0]===body.requestId);
-  if(existing)return _recFinanceAppend_(body,state,event);
+  if(!writing)throw Error('FORBIDDEN');
+  if(body.expectedRevision!==state.revision)throw Error('STALE_REVISION');
   if(previewHash!==body.previewHash)throw Error('PREVIEW_CHANGED');
-  return _recFinanceAppend_(body,state,event);
+  return _recFinanceAppend_(body,state,{kind:'transaction',transaction,input});
  }finally{if(lock)lock.releaseLock();}
 }
 function _recFinanceAppend_(body,state,event){

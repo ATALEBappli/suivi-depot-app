@@ -55,14 +55,14 @@ Les seules nouvelles écritures sont des événements dans `rec_finance_commits`
 ## Préparation reproductible, sans Google
 
 ```sh
-node rec-worker/prepare.mjs /chemin/checkout-suivi-depot-demo 8cee35c60b77ee4cd01960990c4ad937cf52d2d9
+node rec-worker/prepare.mjs
 node --test tests/rec-automation/*.test.mjs tests/rec-server/*.test.mjs tests/rec-worker/*.test.mjs
 node tests/rec-worker/local-mobile.mjs
 node scripts/check-js.mjs
 WRANGLER_SEND_METRICS=false node rec-worker/node_modules/wrangler/bin/wrangler.js deploy --config rec-worker/wrangler.jsonc --dry-run --outdir /tmp/rec-local-build
 ```
 
-Le répertoire de sortie frontend doit être neuf. Les assets de `rec-local/` sont ajoutés au manifeste fermé, avec empreinte de chaque fichier. Le SHA frontend existant reste épinglé ; le code local et ses hashes sont liés au SHA de la PR dans le reçu global. Aucun nouveau workflow. Le workflow manuel existant compile, teste, verrouille et vérifie les octets exacts avant une éventuelle publication approuvée.
+Le répertoire de sortie frontend doit être neuf. Les assets de `rec-local/` sont ajoutés au manifeste fermé, avec empreinte de chaque fichier. Le manifeste, les assets et le reçu global sont liés au même SHA du dépôt principal. Aucun nouveau workflow. Le workflow manuel existant compile, teste, verrouille et vérifie les octets exacts avant une éventuelle publication approuvée.
 
 Le test mobile automatisé utilise Chromium tactile en 390 et 320 px avec vraie authentification workerd/SQLite et données financières simulées. Ce n’est pas une validation Safari réel ni une connexion Google réelle. Le harness interdit les requêtes externes. Exécuter le scénario Safari ci-dessous après mise en service autorisée.
 

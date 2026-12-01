@@ -16,19 +16,14 @@ jobs:
         with:
           node-version: '24'
       - run: node tests/rec-maintenance.mjs
-      - uses: actions/checkout@v4
-        with:
-          repository: ATALEBappli/suivi-depot-demo
-          ref: 8cee35c60b77ee4cd01960990c4ad937cf52d2d9
-          path: work/rec-frontend
-          persist-credentials: false
       - run: npm ci --prefix rec-worker
-      - run: node rec-worker/prepare.mjs work/rec-frontend 8cee35c60b77ee4cd01960990c4ad937cf52d2d9
-      - run: node --test tests/rec-automation/*.test.mjs tests/rec-server/*.test.mjs tests/rec-worker/*.test.mjs
+      - run: node rec-worker/prepare.mjs
+      - run: node --test rec-frontend/tests/*.test.mjs tests/rec-automation/*.test.mjs tests/rec-server/*.test.mjs tests/rec-worker/*.test.mjs
       - run: npm run --prefix rec-worker check
         env:
           WRANGLER_SEND_METRICS: 'false'
       - name: Préparer et tester le bundle compilé exact, sans publication
         run: |
+          mkdir -p work
           node rec-worker/release.mjs create /tmp/rec-worker-dry-run rec-server/public work/rec-worker-release "$GITHUB_SHA"
           node tests/rec-worker/release-smoke.mjs work/rec-worker-release "$GITHUB_SHA"

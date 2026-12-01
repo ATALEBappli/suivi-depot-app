@@ -1,4 +1,4 @@
-let user=null,csrf=null,enabled=false,reference=[],finance=null;
+let user=null,csrf=null,enabled=false;
 let referenceFrameObserver=null;
 function disconnectReferenceFrame(){referenceFrameObserver?.disconnect();referenceFrameObserver=null;}
 function expandReferenceFrame(frame){
@@ -24,21 +24,211 @@ messages.REC_GATEWAY_REDIRECT_FETCH_FAILED='Réponse redirigée par Google indis
 function notice(text=''){ $('notice').textContent=text; }
 function node(tag,text,parent,attrs={}){const e=document.createElement(tag);if(text!==null)e.textContent=text;for(const[k,v]of Object.entries(attrs))e.setAttribute(k,v);parent?.append(e);return e;}
 function field(form,name,label,type='text',options){const l=node('label',label,form);const e=node(options?'select':'input',null,l,{name});if(options)for(const[value,text]of options)node('option',text,e,{value});else e.type=type;e.required=true;return e;}
-async function request(path,body){const r=await fetch('/local/'+path,{method:body?'POST':'GET',credentials:'same-origin',headers:body?{'Content-Type':'application/json','X-REC-CSRF':csrf || ''}:{},...(body?{body:JSON.stringify(body)}:{})});const data=await r.json();if(!r.ok || !data.ok){if(data.error==='SESSION_REQUIRED'){user=null;render();}throw Error(messages[data.error] || 'Contrôle REC refusé ('+(data.error || 'CONNECTION_FAILED')+').');}return data;}
+async function request(path,body){const r=await fetch('/local/'+path,{method:body?'POST':'GET',credentials:'same-origin',headers:body?{'Content-Type':'application/json','X-REC-CSRF':csrf || ''}:{},...(body?{body:JSON.stringify(body)}:{})});const data=await r.json();if(!r.ok || !data.ok){if(data.error==='SESSION_REQUIRED'){user=null;render();}throw Object.assign(Error(messages[data.error] || 'Contrôle REC refusé ('+(data.error || 'CONNECTION_FAILED')+').'),{code:data.error});}return data;}
 const api=body=>request('api',body);
 async function run(fn){try{notice();await fn();}catch(e){notice(e.message || 'Connexion indisponible.');}}
-function formSubmit(form,fn){form.addEventListener('submit',e=>{e.preventDefault();const button=form.querySelector('button[type="submit"]') || form.querySelector('button');if(button)button.disabled=true;run(async()=>{try{await fn();}finally{if(button)button.disabled=false;}});});}
-function render(){ $('login').hidden=!!user;$('workspace').hidden=!user;if(!user){disconnectReferenceFrame();view.replaceChildren();reference=[];finance=null;csrf=null;$('identity').textContent='';return;} $('bootstrap').hidden=true;$('identity').textContent=user.username+' — '+labels[user.role];for(const b of $('nav').querySelectorAll('[data-view]'))b.hidden=b.dataset.view==='entry'?user.role==='reader':b.dataset.view==='settings'?user.role!=='admin':false;show('summary');}
-async function load(){if(!enabled)throw Error(messages.REC_BACKEND_DISABLED);const [r,f]=await Promise.all([api({action:'rec.reference'}),api({action:'finance.read'})]);reference=r.units;finance=f;}
+function formSubmit(form,fn){form.addEventListener('submit',e=>{e.preventDefault();const button=form.querySelector('button[type="submit"]') || form.querySelector('button');if(button?.disabled)return;if(button)button.disabled=true;run(async()=>{try{await fn();}finally{if(button)button.disabled=false;}});});}
+function render(){ $('login').hidden=!!user;$('workspace').hidden=!user;if(!user){disconnectReferenceFrame();view.replaceChildren();csrf=null;$('identity').textContent='';return;} $('bootstrap').hidden=true;$('identity').textContent=user.username+' — '+labels[user.role];for(const b of $('nav').querySelectorAll('[data-view]'))b.hidden=b.dataset.view==='entry'?user.role==='reader':b.dataset.view==='settings'?user.role!=='admin':false;show('summary');}
 function table(parent,head,rows){const wrap=node('div',null,parent,{class:'scroll'}),t=node('table',null,wrap),h=node('tr',null,node('thead',null,t));head.forEach(x=>node('th',x,h));const b=node('tbody',null,t);rows.forEach(row=>{const tr=node('tr',null,b);row.forEach(x=>node('td',String(x ?? ''),tr));});}
-function summary(){node('h2','Synthèse REC',view);node('p','Cette synthèse contient uniquement le nouveau journal des opérations de test REC. Les transactions historiques restent distinctes.',view);if(!enabled){node('p',messages.REC_BACKEND_DISABLED,view);return;}run(async()=>{await load();const incoming=finance.transactions.filter(t=>t.direction==='in').reduce((s,t)=>s+Math.round(t.amount*100),0)/100,outgoing=finance.transactions.filter(t=>t.direction==='out').reduce((s,t)=>s+Math.round(t.amount*100),0)/100;node('p',`Entrées : ${incoming} DA · Sorties : ${outgoing} DA · Solde de test : ${incoming-outgoing} DA`,view);table(view,['Date','Activité','Catégorie','Montant DA','Sens'],finance.transactions.map(t=>[t.operationDate,t.activity,t.category,t.amount,t.direction==='in'?'Entrée':'Sortie']));table(view,['Logement','Type','Locataire','Loyer DA'],reference.map(u=>[u.num,u.type,u.locataire,u.loyer]));});}
-function entry(){node('h2','Saisie — TEST REC',view);if(!enabled){node('p',messages.REC_BACKEND_DISABLED,view);return;}run(async()=>{await load();const f=node('form',null,view),direction=field(f,'direction','Entrée / Sortie','text',[['in','Entrée'],['out','Sortie']]),activity=field(f,'activity','Activité','text',finance.activities.map(a=>[a.id,a.label])),category=field(f,'category','Catégorie','text',[]),sub=field(f,'subcategory','Sous-catégorie','text',[]),date=field(f,'operationDate','Date de l’opération','date'),unit=field(f,'unit','Appartement','text',reference.map(u=>[u.num,u.num+' — '+u.locataire])),tenant=node('p','',f),period=field(f,'period','Période du loyer','month'),amount=field(f,'amount','Montant (DA)','number'),payment=field(f,'payment','Mode de paiement','text',[['cash','Espèces'],['bank','Virement'],['card','Carte'],['cheque','Chèque']]),description=field(f,'description','Description');description.required=false;amount.min='.01';amount.step='.01';node('button','Prévisualiser',f,{type:'submit'});const preview=node('article',null,view);let pending=null,requestId=null;
- function specific(){const c=finance.categories.find(c=>c.id===category.value);sub.replaceChildren();for(const s of c?.subcategories || [])node('option',s,sub,{value:s});sub.parentElement.hidden=!c?.subcategories.length;sub.required=!!c?.subcategories.length;const rent=c?.id==='loyer';for(const e of[unit,period]){e.parentElement.hidden=!rent;e.required=rent;}tenant.hidden=!rent;tenant.textContent='Locataire : '+(reference.find(u=>u.num===unit.value)?.locataire || '');}
- function categories(){category.replaceChildren();for(const c of finance.categories.filter(c=>c.activity===activity.value))node('option',c.label,category,{value:c.id});specific();}activity.onchange=categories;category.onchange=specific;unit.onchange=specific;categories();
- f.addEventListener('input',()=>{pending=null;preview.replaceChildren();});f.addEventListener('change',()=>{pending=null;preview.replaceChildren();});
- formSubmit(f,async()=>{const data=Object.fromEntries(new FormData(f));data.amount=Number(data.amount);if(category.value!=='loyer'){delete data.unit;delete data.period;}if(!sub.required)delete data.subcategory;pending=await api({action:'finance.preview',transaction:data});requestId=crypto.randomUUID();preview.replaceChildren();node('h3','Prévisualisation — aucun enregistrement effectué',preview);table(preview,['Champ','Valeur'],Object.entries(pending.transaction));const button=node('button','Confirmer l’enregistrement de TEST',preview,{type:'button'});button.onclick=()=>run(async()=>{button.disabled=true;try{const result=await api({action:'finance.write',transaction:data,expectedRevision:pending.revision,previewHash:pending.previewHash,requestId});node('p','Opération de test enregistrée (révision '+result.revision+').',preview);pending=null;}catch(e){button.disabled=false;throw e;}});});});}
+const payments=[['cash','Espèces'],['bank','Virement'],['card','Carte'],['cheque','Chèque']];
+const directions=[['in','Entrée'],['out','Sortie']];
+const money=new Intl.NumberFormat('fr-FR',{maximumFractionDigits:2});
+const financeMessages={
+ INVALID_FINANCE:'Vérifiez la date, le montant et les champs de l’opération.',
+ INVALID_REFERENCE:'Le logement ou le bail ne correspond plus. Vérifiez le référentiel.',
+ INVALID_CATALOG:'Vérifiez les libellés et les sous-catégories du catalogue.',
+ DUPLICATE_RENT:'Un loyer identique est déjà enregistré pour ce logement, ce locataire et cette période.',
+ STALE_REVISION:'Les données ont changé. Actualisez avant de recommencer.',
+ PREVIEW_CHANGED:'Le référentiel a changé. Refaites la prévisualisation.',
+ IDEMPOTENCY_CONFLICT:'Cette demande correspond à un enregistrement différent. Vérifiez la synthèse.',
+ COMMIT_TOO_LARGE:'La saisie dépasse la taille maximale autorisée.'
+};
+Object.assign(messages,financeMessages);
+function setOptions(select,options,{blank}={}){
+ const previous=select.value;
+ select.replaceChildren();
+ if(blank)node('option',blank,select,{value:''});
+ for(const [value,label] of options)node('option',label,select,{value});
+ if([...select.options].some(o=>o.value===previous))select.value=previous;
+}
+function toggle(control,visible){
+ control.parentElement.hidden=!visible;
+ control.disabled=!visible;
+}
+const localDate=()=>new Date().toLocaleDateString('sv-SE');
+function summary(parent){
+ node('h2','Synthèse REC',parent);
+ node('p','Historique des opérations de test REC',parent);
+ if(!enabled){node('p',messages.REC_BACKEND_DISABLED,parent);return;}
+ run(async()=>{
+  const data=await api({action:'finance.read'});
+  const filters=node('form',null,parent,{class:'finance-filters'});
+  filters.onsubmit=e=>e.preventDefault();
+  const activity=field(filters,'filterActivity','Activité','text',[['','Toutes'],...data.activities.map(a=>[a.id,a.label])]);
+  const direction=field(filters,'filterDirection','Sens','text',[['','Tous'],...directions]);
+  const period=field(filters,'filterPeriod','Mois de l’opération','month');
+  period.required=false;
+  const results=node('article',null,parent);
+  function refresh(){
+   const transactions=data.transactions.filter(t=>(!activity.value || t.activity===activity.value) &&
+    (!direction.value || t.direction===direction.value) && (!period.value || t.operationDate.startsWith(period.value+'-')));
+   const total=direction=>transactions.reduce((s,t)=>s+(t.direction===direction?Math.round(t.amount*100):0),0);
+   results.replaceChildren();
+   node('p',`Entrées : ${money.format(total('in')/100)} DA · Sorties : ${money.format(total('out')/100)} DA · Solde : ${money.format((total('in')-total('out'))/100)} DA`,results);
+   if(!transactions.length){node('p','Aucune opération pour ces filtres.',results);return;}
+   table(results,['Date','Sens','Activité','Catégorie','Description','Montant (DA)'],transactions.slice().reverse().map(t=>[
+    t.operationDate,directions.find(([id])=>id===t.direction)?.[1],data.activities.find(a=>a.id===t.activity)?.label,
+    [data.categories.find(c=>c.id===t.category)?.label || t.category,t.subcategory].filter(Boolean).join(' / '),
+    [t.unit,t.tenant,t.period,t.description].filter(Boolean).join(' · '),money.format(t.amount)
+   ]));
+  }
+  filters.addEventListener('input',refresh);
+  refresh();
+ });
+}
+function entry(parent){
+ node('h2','Saisie — TEST REC',parent);
+ if(!enabled){node('p',messages.REC_BACKEND_DISABLED,parent);return;}
+ run(async()=>{
+  const data=await api({action:'finance.read'});
+  const rentals=data.rentals ?? (await api({action:'rec.reference'})).units;
+  const f=node('form',null,parent),fields=node('fieldset',null,f,{class:'finance-fields'});
+  const direction=field(fields,'direction','Sens de l’opération','text',directions);
+  const activity=field(fields,'activity','Activité','text',data.activities.map(a=>[a.id,a.label]));
+  const category=field(fields,'category','Catégorie','text',[]);
+  const sub=field(fields,'subcategory','Sous-catégorie','text',[]);
+  const unit=field(fields,'unit','Logement','text',[]);
+  const tenant=field(fields,'bailId','Locataire','text',[]);
+  const period=field(fields,'period','Période du loyer','month');
+  const date=field(fields,'operationDate','Date de l’opération','date');date.value=localDate();
+  const payment=field(fields,'payment','Mode de paiement','text',payments);
+  const description=field(fields,'description','Description');description.required=false;description.maxLength=300;
+  const amount=field(fields,'amount','Montant (DA)','number');amount.min='.01';amount.max='100000000';amount.step='.01';
+  const submit=node('button','Prévisualiser',fields,{type:'submit'});
+  const preview=node('article',null,parent);preview.hidden=true;
+  let candidates=[],pending=null,version=0,writing=false;
+  function showTenant(){
+   const matches=candidates.filter(u=>u.num===unit.value);
+   setOptions(tenant,matches.map(u=>[u.bailId || 'legacy',u.locataire+(matches.length>1 && u.depart?' — sortie '+u.depart:'')]),
+    matches.length===1?{}:{blank:'Choisir un locataire'});
+   const u=matches.find(u=>(u.bailId || 'legacy')===tenant.value);
+   const suggested=category.value==='loyer'?(u?.loyers?.find(l=>!l.effet || l.effet<=date.value)?.montant ?? u?.loyer):u?.caution;
+   amount.value=suggested>0?String(suggested):'';
+  }
+  function showRentals(){
+   const rent=category.value==='loyer',caution=activity.value==='depot' && category.value==='caution',refund=caution && direction.value==='out';
+   for(const control of [unit,tenant])toggle(control,rent || caution);
+   toggle(period,rent);
+   if(!rent && !caution)return;
+   candidates=rentals.filter(u=>u.locataire && (u.actif!==false || refund) &&
+    (!u.arrivee || u.arrivee<=date.value) && (!u.depart || date.value<u.depart || refund));
+   setOptions(unit,[...new Map(candidates.map(u=>[u.num,u.num+' — '+u.type]))].sort(([a],[b])=>a.localeCompare(b)),
+    {blank:'Choisir un logement'});
+   showTenant();
+  }
+  function showCategory(){
+   const c=data.categories.find(c=>c.id===category.value);
+   setOptions(sub,(c?.subcategories ?? []).map(s=>[s,s]),{blank:'Choisir une sous-catégorie'});
+   toggle(sub,Boolean(c?.subcategories.length));
+   amount.value='';
+   submit.disabled=!c;
+   showRentals();
+  }
+  function showActivity(){
+   setOptions(category,data.categories.filter(c=>c.activity===activity.value && (c.id!=='loyer' || direction.value==='in'))
+    .map(c=>[c.id,c.label]),{blank:'Choisir une catégorie'});
+   showCategory();
+  }
+  direction.onchange=activity.onchange=showActivity;
+  category.onchange=showCategory;
+  unit.onchange=tenant.onchange=showTenant;
+  date.onchange=showRentals;
+  showActivity();
+  function invalidate(){version++;pending=null;preview.replaceChildren();preview.hidden=true;}
+  f.addEventListener('input',invalidate);
+  f.addEventListener('change',invalidate);
+  formSubmit(f,async()=>{
+   if(writing || pending || !category.value)return;
+   const current=version,transaction=Object.fromEntries(new FormData(f));
+   transaction.amount=Number(transaction.amount);
+   if(transaction.bailId==='legacy')delete transaction.bailId;
+   const result=await api({action:'finance.preview',transaction});
+   if(current!==version || !parent.isConnected)return;
+   pending={action:'finance.write',transaction,expectedRevision:result.revision,previewHash:result.previewHash,requestId:crypto.randomUUID()};
+   preview.replaceChildren();preview.hidden=false;
+   node('h3','Prévisualisation — TEST REC',preview);
+   const t=result.transaction;
+   table(preview,['Champ','Valeur'],[
+    ['Sens',directions.find(([id])=>id===t.direction)?.[1]],['Activité',data.activities.find(a=>a.id===t.activity)?.label],
+    ['Catégorie',category.selectedOptions[0].textContent],['Sous-catégorie',t.subcategory],['Logement',t.unit],['Locataire',t.tenant],
+    ['Période',t.period],['Date',t.operationDate],['Mode de paiement',payments.find(([id])=>id===t.payment)?.[1]],
+    ['Description',t.description],['Montant',money.format(t.amount)+' DA']
+   ].filter(([,value])=>value));
+   const confirm=node('button','Confirmer l’enregistrement de TEST',preview,{type:'button'});
+   confirm.onclick=()=>{
+    if(!pending || writing)return;
+    writing=true;fields.disabled=true;confirm.disabled=true;
+    run(async()=>{
+     try{
+      await api(pending);
+      pending=null;
+      if(parent.isConnected)show('summary');
+      notice('Opération de test enregistrée.');
+     }catch(e){
+      if(['STALE_REVISION','PREVIEW_CHANGED','DUPLICATE_RENT'].includes(e.code))invalidate();
+      else confirm.disabled=false;
+      throw e;
+     }finally{writing=false;fields.disabled=false;}
+    });
+   };
+  });
+ });
+}
+function configureCategories(parent){
+ run(async()=>{
+  const data=await api({action:'finance.read'});
+  const f=node('form',null,parent);
+  node('h3','Catégories et sous-catégories',f);
+  const chosen=field(f,'catalogActivity','Activité','text',data.activities.map(a=>[a.id,a.label]));
+  const list=node('div',null,f);
+  const rows=structuredClone(data.categories);
+  function add(row){rows.push(row);renderRows();}
+  function renderRows(){
+   list.replaceChildren();
+   for(const c of rows.filter(c=>c.activity===chosen.value)){
+    const card=node('fieldset',null,list,{class:'category-row'});
+    const name=field(card,'catalogLabel','Libellé');name.value=c.label;name.maxLength=80;
+    const sub=node('textarea',c.subcategories.join('\n'),node('label','Sous-catégories (une par ligne)',card),{rows:'3'});
+    name.oninput=()=>{c.label=name.value;};
+    sub.oninput=()=>{c.subcategories=sub.value.split('\n').map(s=>s.trim()).filter(Boolean);};
+    node('button','Retirer la catégorie',card,{type:'button'}).onclick=()=>{rows.splice(rows.indexOf(c),1);renderRows();};
+   }
+   for(const standard of data.defaultCategories ?? []){
+    if(standard.activity===chosen.value && !rows.some(c=>c.id===standard.id)){
+     node('button','Ajouter '+standard.label,list,{type:'button'}).onclick=()=>add(structuredClone(standard));
+    }
+   }
+  }
+  chosen.onchange=renderRows;
+  node('button','Ajouter une catégorie',f,{type:'button'}).onclick=()=>add({
+   id:'cat-'+crypto.randomUUID(),activity:chosen.value,label:'',subcategories:[]
+  });
+  node('button','Enregistrer les catégories',f,{type:'submit'});
+  renderRows();
+  let save=null;
+  formSubmit(f,async()=>{
+   const categories=rows.map(c=>({...c,label:c.label.trim()}));
+   if(categories.some(c=>!c.label))throw Error('Renseignez le libellé de chaque catégorie.');
+   const payload=JSON.stringify(categories);
+   if(save?.payload!==payload)save={payload,requestId:crypto.randomUUID()};
+   const result=await api({action:'finance.configure',categories,expectedRevision:data.revision,requestId:save.requestId});
+   data.revision=result.revision;save=null;
+   notice('Catégories enregistrées.');
+  });
+ });
+}
 function users(parent=view){const panel=node('article',null,parent);node('h3','Utilisateurs',panel);run(async()=>{const result=await request('users',{action:'list'});table(panel,['Identifiant','Rôle','Actif'],result.users.map(u=>[u.username,labels[u.role],u.active?'Oui':'Non']));});const f=node('form',null,panel);node('p','Pour modifier un compte, renseignez son identifiant existant. Toute modification révoque ses sessions.',f);field(f,'username','Identifiant');field(f,'role','Rôle','text',Object.entries(labels));const active=field(f,'active','État','text',[['true','Actif'],['false','Désactivé']]);const password=field(f,'password','Nouveau mot de passe (15 caractères minimum)','password');password.required=false;password.autocomplete='new-password';const current=field(f,'currentPassword','Votre mot de passe administrateur','password');current.autocomplete='current-password';node('button','Enregistrer le compte',f,{type:'submit'});formSubmit(f,async()=>{await request('users',{action:'save',...Object.fromEntries(new FormData(f)),active:active.value==='true'});f.reset();notice('Compte enregistré. Ses anciennes sessions sont révoquées.');});}
-function settings(){
+function settings(view){
  node('h2','Paramétrage',view);
  node('p','Choisissez une rubrique pour gérer les logements, les catégories ou les utilisateurs.',view);
  const tabs=node('nav',null,view,{class:'settings-tabs','aria-label':'Rubriques du paramétrage'});
@@ -87,18 +277,11 @@ function settings(){
   frame.addEventListener('load',()=>{frame.contentWindow.recReferenceRequest=async body=>api(body);expandReferenceFrame(frame);});
   opened=true;
  }
- if(opened)run(async()=>{
-  await load();const f=node('form',null,panels.categories);
-  node('h3','Catégories et sous-catégories',f);
-  node('p','Les quatre activités sont fixes. Les catégories et sous-catégories sont personnalisables (format JSON).',f);
-  const area=node('textarea',null,f,{rows:'12','aria-label':'Catégories JSON'});area.value=JSON.stringify(finance.categories,null,2);
-  node('button','Enregistrer les catégories',f,{type:'submit'});
-  formSubmit(f,async()=>{await api({action:'finance.configure',categories:JSON.parse(area.value),expectedRevision:finance.revision,requestId:crypto.randomUUID()});notice('Catégories enregistrées.');});
- });
+ if(opened)configureCategories(panels.categories);
  users(panels.users);
 }
-function account(){node('h2','Changer mon mot de passe',view);const f=node('form',null,view);field(f,'currentPassword','Mot de passe actuel','password');const p=field(f,'password','Nouveau mot de passe (15 caractères minimum)','password');p.minLength=15;p.autocomplete='new-password';node('button','Changer et fermer les sessions',f,{type:'submit'});formSubmit(f,async()=>{await request('password',Object.fromEntries(new FormData(f)));user=null;f.reset();render();notice('Mot de passe changé. Reconnectez-vous.');});}
-function show(name){disconnectReferenceFrame();view.replaceChildren();if(name==='entry' && user.role==='reader' || name==='settings' && user.role!=='admin')return;({summary,entry,settings,account}[name] || summary)();}
+function account(view){node('h2','Changer mon mot de passe',view);const f=node('form',null,view);field(f,'currentPassword','Mot de passe actuel','password');const p=field(f,'password','Nouveau mot de passe (15 caractères minimum)','password');p.minLength=15;p.autocomplete='new-password';node('button','Changer et fermer les sessions',f,{type:'submit'});formSubmit(f,async()=>{await request('password',Object.fromEntries(new FormData(f)));user=null;f.reset();render();notice('Mot de passe changé. Reconnectez-vous.');});}
+function show(name){disconnectReferenceFrame();view.replaceChildren();if(name==='entry' && user.role==='reader' || name==='settings' && user.role!=='admin')return;({summary,entry,settings,account}[name] || summary)(node('section',null,view));}
 $('nav').addEventListener('click',e=>{if(e.target.dataset.view)show(e.target.dataset.view);});
 formSubmit($('login-form'),async()=>{const data=await request('login',Object.fromEntries(new FormData($('login-form'))));user=data.user;csrf=data.csrf;$('login-form').reset();const s=await request('session');enabled=s.backendEnabled;render();});
 formSubmit($('bootstrap-form'),async()=>{await request('bootstrap',Object.fromEntries(new FormData($('bootstrap-form'))));$('bootstrap-form').reset();$('bootstrap').hidden=true;$('login').hidden=false;notice('Administrateur REC créé. Connectez-vous avec votre identifiant et votre mot de passe.');});

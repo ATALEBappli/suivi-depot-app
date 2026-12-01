@@ -4,7 +4,8 @@ import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {execFileSync} from 'node:child_process';
+import {prepare} from '../../rec-worker/prepare.mjs';
+import {fileURLToPath} from 'node:url';
 import {site} from '../../rec-server/site.mjs';
 import {resolve,extname} from 'node:path';
 import {createRequire} from 'node:module';
@@ -15,7 +16,7 @@ import {pins} from '../../rec-server/security.mjs';
 import {runtime} from '../../scripts/v2-local-runtime.mjs';
 import {fakeProvider} from './fake-provider.mjs';
 const {chromium}=createRequire(import.meta.url)('playwright');
-const root=resolve(process.env.REC_FRONT_DIR || '/workspace/suivi-depot-demo');
+const root=fileURLToPath(new URL('../../rec-frontend',import.meta.url)).replace(/\/$/,'');
 const google=runtime({signedTransport:true,properties:{REFERENTIEL_V2:'0',REC_GATEWAY_KEY:'a'.repeat(64),REC_USER_ALLOWLIST:JSON.stringify([{email:'hot-rec@example.invalid',sub:'subject-fictif',role:'admin'}])}});
 const cache=new Map(),digest=google.api.Utilities.computeDigest;
 google.api.ScriptApp={getScriptId:()=> 'SCRIPT_FICTIF'};
@@ -25,12 +26,11 @@ google.api.Utilities.computeHmacSha256Signature=(s,k)=>[...createHmac('sha256',k
 const provider=fakeProvider(),cfg={base:'http://127.0.0.1:4180',front:'http://127.0.0.1:4180/',origin:'http://127.0.0.1:4180',clientId:'fake-client',clientSecret:'FAKE_SERVER_ONLY',allowed:[{email:'hot-rec@example.invalid',sub:'subject-fictif',role:'admin'}],endpoint:'https://script.google.com/macros/s/REC_FICTIF/exec',key:'a'.repeat(64)};
 const call=bridge(cfg,{fetcher:async(url,o)=>({ok:true,status:200,json:async()=>google.post(JSON.parse(o.body))})});
 const entry='http://127.0.0.1:4179',temp=mkdtempSync(tmpdir()+'/rec-browser-');
-const frontendSha=execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim();
-execFileSync(process.execPath,['scripts/prepare-cloud-run-site.mjs',frontendSha,temp+'/site'],{cwd:root});
+prepare({out:temp+'/site'});
 const server=createServer(application(cfg,{fetcher:provider.fetcher,call,serveSite:site(temp+'/site',cfg.base)}));
 const pages=createServer(async(req,res)=>{try{
  const path=decodeURIComponent(new URL(req.url,cfg.front).pathname),file=resolve(root,'.'+(path==='/'?'/index.html':path));if(!file.startsWith(root+'/'))throw Error();
- let body=await readFile(file);if(path==='/rec-config.mjs')body=Buffer.from('export default {apiBase:"'+cfg.base+'"};');
+ const body=path==='/rec-config.mjs'?Buffer.from('export default {apiBase:"'+cfg.base+'"};'):await readFile(file);
  // Pages garde connect-src none : seulement une redirection vers l'origine isolée.
  res.writeHead(200,{'Content-Type':({'.html':'text/html','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.woff2':'font/woff2'})[extname(file)] || 'application/octet-stream'});res.end(body);
 }catch{res.writeHead(404);res.end();}});
