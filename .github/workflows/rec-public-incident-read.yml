@@ -1,0 +1,22 @@
+name: REC incident public — lecture ponctuelle
+on:
+  push:
+    branches: [fix/rec-public-assets-ios]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  webkit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/rec-browser" --no-package-lock playwright@1.65.1
+          node "$RUNNER_TEMP/rec-browser/node_modules/playwright/cli.js" install --with-deps webkit
+          NODE_PATH="$RUNNER_TEMP/rec-browser/node_modules" node tests/rec-worker/date-webkit.mjs
