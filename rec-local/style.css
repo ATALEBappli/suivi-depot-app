@@ -20,3 +20,10 @@
 .tenant-table tr.type-f3 td:first-child{background:#e8f7e9}
 .tenant-table tr.type-f4 td:first-child{background:#fff2e4}
 @media(max-width:620px){.tenant-table{font-size:.8rem;min-width:840px}.tenant-table th,.tenant-table td{padding:.55rem .5rem}}
+
+.finance-fields,.category-row{min-width:0;border:0;padding:0;margin:0}
+.category-row{border-bottom:1px solid #e0e8ef;padding-bottom:.8rem;margin-bottom:.8rem}
+@media(min-width:780px){
+ .finance-fields,.finance-filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 1.1rem}
+ .finance-fields>button{grid-column:1/-1;justify-self:start}
+}

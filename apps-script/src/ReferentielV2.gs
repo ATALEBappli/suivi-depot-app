@@ -72,7 +72,7 @@ var ReferentielV2 = (() => {
       if (r.numero !== r.numero.trim() || nums.has(numero(r.numero)) || typeof r.actif !== 'boolean' || (r.disponibilite !== undefined && !['libre','travaux'].includes(r.disponibilite))) fail('INVALID_LOGEMENT'); nums.add(numero(r.numero));
       if(r.loyerReference !== undefined)amount(r.loyerReference,true);
     });
-    s.locataires.forEach(r => {object(r,['id','nom','complement','cassePersonnalisee','archive']);text(r.nom);text(r.complement,false);if(r.archive!==undefined && typeof r.archive!=='boolean')fail('INVALID_TENANT');});
+    s.locataires.forEach(r => {object(r,['id','nom','prenom','complement','cassePersonnalisee','archive']);text(r.nom);text(r.prenom ?? '',false);text(r.complement,false);if(r.archive!==undefined && typeof r.archive!=='boolean')fail('INVALID_TENANT');});
     s.baux.forEach(b => {
       object(b,['id','logementId','locataireId','arrivee','depart','suiviFinancierDepuis','statut','cautionPrevue','devise']);
       find(s,'logements',b.logementId);find(s,'locataires',b.locataireId);
@@ -138,12 +138,13 @@ var ReferentielV2 = (() => {
         if(d.loyerReference!==undefined || before?.loyerReference!==undefined)after.loyerReference=amount(d.loyerReference ?? before?.loyerReference ?? null,true);
         allowedReference(s,'types',after.type,before?.type);allowedReference(s,'etages',after.etage,before?.etage);break;
       case 'locataire':
-        object(d,['id','nom','complement','cassePersonnalisee','archive']);entity='locataires';if(d.id)before=copy(find(s,entity,d.id));
+        object(d,['id','nom','prenom','complement','cassePersonnalisee','archive']);entity='locataires';if(d.id)before=copy(find(s,entity,d.id));
         if(d.cassePersonnalisee!==undefined && typeof d.cassePersonnalisee!=='boolean')fail('INVALID_FIELDS');
         after={id:d.id || id(),nom:nom(d.nom,d.cassePersonnalisee===true),complement:text(d.complement ?? '',false)};
+        const prenom=text(d.prenom ?? before?.prenom ?? '',false);if(prenom)after.prenom=nom(prenom,d.cassePersonnalisee===true);
         if(d.archive!==undefined || before?.archive!==undefined)after.archive=d.archive ?? before?.archive;
         if(d.cassePersonnalisee)after.cassePersonnalisee=true;
-        if(s.locataires.some(t=>t.id!==after.id && key(t.nom)===key(after.nom)))fail('DUPLICATE_TENANT');break;
+        if(s.locataires.some(t=>t.id!==after.id && key(t.nom)===key(after.nom) && (t.prenom || '').toLocaleLowerCase('fr')===(after.prenom || '').toLocaleLowerCase('fr')))fail('DUPLICATE_TENANT');break;
       case 'bail':
         object(d,['id','logementId','locataireId','arrivee','depart','suiviFinancierDepuis','statut','cautionPrevue','loyer']);entity='baux';
         if(d.id) {
@@ -217,31 +218,38 @@ var ReferentielV2 = (() => {
 // Modèle pur des opérations de TEST REC. Aucun mouvement historique n'est modifié.
 var RecFinance=(function(){
  const activities=[{id:'depot',label:'Dépôt locatif'},{id:'headm',label:'HEADM — Construction'},{id:'charges',label:'Charges communes'},{id:'famille',label:'Famille / Divers'}];
- const defaults=[{id:'loyer',activity:'depot',label:'Loyer',subcategories:[]},{id:'travaux',activity:'headm',label:'Travaux',subcategories:[]},{id:'entretien',activity:'charges',label:'Entretien',subcategories:[]},{id:'divers',activity:'famille',label:'Divers',subcategories:[]}];
+ const defaults=[{id:'loyer',activity:'depot',label:'Loyer',subcategories:[]},{id:'caution',activity:'depot',label:'Caution',subcategories:[]},{id:'travaux',activity:'headm',label:'Travaux',subcategories:[]},{id:'entretien',activity:'charges',label:'Entretien',subcategories:[]},{id:'divers',activity:'famille',label:'Divers',subcategories:[]}];
  const ensure=(v,c)=>{if(!v)throw Error(c);};
  function text(v,max){ensure(typeof v==='string' && v.trim() && v.length<=max && !/[\x00-\x1f]/.test(v),'INVALID_FINANCE');return v.trim();}
  function catalog(value){
   ensure(Array.isArray(value) && value.length>0 && value.length<=100,'INVALID_CATALOG');const seen={};
   return value.map(c=>{ensure(c && /^[a-z][a-z0-9_-]{1,49}$/.test(c.id) && !seen[c.id] && activities.some(a=>a.id===c.activity),'INVALID_CATALOG');seen[c.id]=true;
    ensure(Array.isArray(c.subcategories) && c.subcategories.length<=30 && new Set(c.subcategories).size===c.subcategories.length,'INVALID_CATALOG');
-   if(c.id==='loyer')ensure(c.activity==='depot','INVALID_CATALOG');
+   if(['loyer','caution'].includes(c.id))ensure(c.activity==='depot','INVALID_CATALOG');
    const subcategories=c.subcategories.map(s=>text(s,80));ensure(new Set(subcategories).size===subcategories.length,'INVALID_CATALOG');
    return {id:c.id,activity:c.activity,label:text(c.label,80),subcategories};});
  }
  function transaction(input,categories,units){
   ensure(input && typeof input==='object' && !Array.isArray(input),'INVALID_FINANCE');
-  ensure(Object.keys(input).every(k=>['direction','activity','category','subcategory','operationDate','period','amount','payment','unit','description'].includes(k)),'INVALID_FINANCE');
+  ensure(Object.keys(input).every(k=>['direction','activity','category','subcategory','operationDate','period','amount','payment','unit','bailId','description'].includes(k)),'INVALID_FINANCE');
   const c=categories.find(c=>c.id===input.category && c.activity===input.activity);
   ensure(c && ['in','out'].includes(input.direction) && ['cash','bank','card','cheque'].includes(input.payment),'INVALID_FINANCE');
   ensure(typeof input.operationDate==='string' && /^\d{4}-\d{2}-\d{2}$/.test(input.operationDate) && new Date(input.operationDate).toISOString().slice(0,10)===input.operationDate,'INVALID_FINANCE');
   ensure(typeof input.amount==='number' && Number.isFinite(input.amount) && input.amount>0 && input.amount<=100000000 && Math.abs(input.amount*100-Math.round(input.amount*100))<0.000001,'INVALID_FINANCE');
   ensure(c.subcategories.length?c.subcategories.includes(input.subcategory):!input.subcategory,'INVALID_FINANCE');
   const result={environment:'REC',testOnly:true,direction:input.direction,activity:c.activity,category:c.id,subcategory:input.subcategory || '',operationDate:input.operationDate,amount:Math.round(input.amount*100)/100,payment:input.payment,description:input.description?text(input.description,300):''};
-  if(c.id==='loyer'){
-   ensure(input.direction==='in' && typeof input.period==='string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(input.period),'INVALID_FINANCE');
-   const matches=units.filter(u=>u.num===input.unit);ensure(matches.length===1 && matches[0].locataire,'INVALID_REFERENCE');
-   result.unit=matches[0].num;result.tenant=matches[0].locataire;result.period=input.period;
-  }else ensure(!input.unit && !input.period,'INVALID_FINANCE');
+  if(['loyer','caution'].includes(c.id)){
+   const rent=c.id==='loyer';
+   ensure(rent?input.direction==='in' && typeof input.period==='string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(input.period):!input.period,'INVALID_FINANCE');
+   const matches=units.filter(u=>u.num===input.unit && u.locataire && (!input.bailId || u.bailId===input.bailId) &&
+    (!u.arrivee || u.arrivee<=input.operationDate) &&
+    (!u.depart || input.operationDate<u.depart || (!rent && input.direction==='out' && input.bailId===u.bailId)));
+   ensure(matches.length===1,'INVALID_REFERENCE');
+   const unit=matches[0];
+   result.unit=unit.num;result.tenant=unit.locataire;
+   if(rent)result.period=input.period;
+   if(unit.bailId)result.bailId=unit.bailId;
+  }else ensure(!input.unit && !input.period && !input.bailId,'INVALID_FINANCE');
   return result;
  }
  return {activities,defaults,catalog,transaction};

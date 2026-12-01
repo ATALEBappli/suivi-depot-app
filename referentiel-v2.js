@@ -2,6 +2,7 @@
 (() => {
   'use strict';
   const N=ReferentielV2.normalizers;
+  const tenantName=t=>[t?.prenom,t?.nom].filter(Boolean).join(' ');
   const errors={INVALID_IMPORT:'Le fichier doit contenir entre 1 et 5 000 logements.',AMBIGUOUS_TENANT:'Plusieurs fiches correspondent à ce locataire. Vérifiez le référentiel avant import.',INVALID_TEXT:'Un champ obligatoire est vide ou contient une valeur interdite.',INVALID_AMOUNT:'Montant invalide : utiliser un nombre positif ou nul avec deux décimales maximum.',INVALID_DATE:'Date invalide.',OVERLAPPING_BAILS:'Une location existe déjà sur cette période. Renseignez son départ avant de créer la suivante.',INVALID_RENT_EFFECT:'La date du nouveau loyer doit être aujourd’hui ou ultérieure, après les versions existantes.',DUPLICATE_TENANT:'Ce locataire existe déjà.',INVALID_LOGEMENT:'Numéro déjà utilisé ou logement invalide.',INVALID_TENANT:'Fiche locataire invalide.',INACTIVE_ENTITY:'Le logement est indisponible ou le locataire est archivé.',ACTIVE_LEASE_CONFLICT:'Terminez le bail actif avant de mettre le logement en travaux ou d’archiver une fiche.',DUPLICATE_NUMBER:'Deux lignes portent le même numéro après normalisation.',INACTIVE_OR_UNKNOWN_REFERENCE:'Type ou étage absent des valeurs actives. Vérifiez le Paramétrage.',DUPLICATE_REFERENCE:'Cette valeur existe déjà.',REFERENCE_IN_USE:'Cette valeur est utilisée : elle peut être désactivée, mais pas renommée.',V2_DISABLED:'Les écritures V2 ne sont pas activées en REC.',STALE_REVISION:'Le référentiel a changé. Actualisez puis recommencez.',IMPORT_CONFLICT:'Import en conflit : aucune donnée remplacée.'};
   let loaded, pendingImport=null, pendingMigration=null, pendingWrite=null, busy=false, selectedTenant='', selectedHousing='';
   const writable=()=>!!loaded?.active && loaded?.canWrite!==false;
@@ -35,7 +36,7 @@
     const s=loaded.state;const target=$('baux');target.replaceChildren();
     for(const b of s.baux.filter(b=>b.logementId===$('bail-filter').value)) {
       const item=document.createElement('div');item.className='bail';
-      const name=s.locataires.find(t=>t.id===b.locataireId)?.nom;
+      const name=tenantName(s.locataires.find(t=>t.id===b.locataireId));
       const lines=[`${name} — ${b.statut} — ${b.id}`,`Arrivée : ${b.arrivee || 'inconnue'} ; départ : ${b.depart || 'inconnu'} ; suivi financier fiable depuis : ${b.suiviFinancierDepuis || 'non renseigné'}`,`Caution prévue : ${b.cautionPrevue === null?'inconnue':b.cautionPrevue+' DA'}. Encaissée, restitutions, retenues, solde : non déterminés, à rapprocher des opérations de caisse.`,...s.loyers.filter(l=>l.bailId===b.id).map(l=>`Loyer : ${l.montant} DA ; effet : ${l.effet || 'loyer mensuel initial'}`)];
       const p=document.createElement('p');p.textContent=lines.join('\n');p.style.whiteSpace='pre-line';item.append(p,button('Modifier les dates / caution',()=>setBailForm(b)));target.append(item);
     }
@@ -76,7 +77,7 @@
       const b=leases.get(t.id),l=b?s.logements.find(l=>l.id===b.logementId):null,amount=b?ReferentielV2.rent(s,b.id,at):null;
       const tr=document.createElement('tr');tr.dataset.id=t.id;tr.dataset.type=l?.type || '';tr.tabIndex=0;tr.setAttribute('aria-selected',String(selectedTenant===t.id));
       const caution=b?.cautionPrevue ?? (amount!==null?Math.max(0,amount-2000):null);
-      [l?.numero || '—',t.nom,l?.type || '—',money(amount),b?.arrivee || '—',b?.depart || '—',money(caution)+(b && b.cautionPrevue===null && amount!==null?' *':''),b?'Actif':'Inactif'].forEach(v=>cell(tr,v));
+      [l?.numero || '—',tenantName(t),l?.type || '—',money(amount),b?.arrivee || '—',b?.depart || '—',money(caution)+(b && b.cautionPrevue===null && amount!==null?' *':''),b?'Actif':'Inactif'].forEach(v=>cell(tr,v));
       tr.addEventListener('click',()=>{selectedTenant=t.id;render();});tr.addEventListener('keydown',e=>{if(e.key==='Enter'){selectedTenant=t.id;render();}});people.append(tr);
     }
     for(const l of s.logements){
@@ -88,9 +89,9 @@
     }
     options($('bail-filter'),s.logements,l=>`${l.numero} — ${l.type}`);
     options($('bail-form').elements.logementId,s.logements,l=>l.numero);
-    options($('bail-form').elements.locataireId,s.locataires,t=>t.nom);
-    options($('loyer-form').elements.bailId,s.baux.filter(b=>b.statut==='actif'),b=>`${s.logements.find(l=>l.id===b.logementId).numero} — ${s.locataires.find(t=>t.id===b.locataireId).nom}`);
-    options($('tenant-edit'),[{id:'',nom:'Nouveau locataire'},...s.locataires],t=>t.nom);
+    options($('bail-form').elements.locataireId,s.locataires,tenantName);
+    options($('loyer-form').elements.bailId,s.baux.filter(b=>b.statut==='actif'),b=>`${s.logements.find(l=>l.id===b.logementId).numero} — ${tenantName(s.locataires.find(t=>t.id===b.locataireId))}`);
+    options($('tenant-edit'),[{id:'',nom:'Nouveau locataire'},...s.locataires],tenantName);
     options($('logement-edit'),[{id:'',numero:'Ajouter un nouveau logement / local'},...s.logements],l=>l.numero);
     $('numeros').replaceChildren();for(const n of new Set([...Array.from({length:20},(_,i)=>String(i+1).padStart(2,'0')),...s.logements.map(l=>N.numero(l.numero))])){const o=document.createElement('option');o.value=n;$('numeros').append(o);}
     $('history').textContent=JSON.stringify(s.historique,null,2);
@@ -124,7 +125,7 @@
   $('bail-form').addEventListener('reset',()=>{queueMicrotask(()=>{const f=$('bail-form');f.elements.id.value='';for(const k of ['logementId','locataireId','loyer'])f.elements[k].disabled=false;f.elements.loyer.required=true;$('initial-rent').hidden=false;});});
   $('logement-form').addEventListener('reset',()=>{queueMicrotask(()=>{$('logement-form').elements.id.value='';$('logement-edit').value='';$('housing-title').textContent='Ajouter un logement / local';$('housing-save').textContent='Ajouter le logement / local';});});
   $('locataire-form').addEventListener('reset',()=>{queueMicrotask(()=>{$('locataire-form').elements.id.value='';});});
-  $('tenant-edit').addEventListener('change',()=>{const t=loaded.state.locataires.find(t=>t.id===$('tenant-edit').value);fill($('locataire-form'),t?{...t,cassePersonnalisee:!!t.cassePersonnalisee}: {id:'',nom:'',complement:'',cassePersonnalisee:false});});
+  $('tenant-edit').addEventListener('change',()=>{const t=loaded.state.locataires.find(t=>t.id===$('tenant-edit').value);fill($('locataire-form'),t?{...t,prenom:t.prenom || '',cassePersonnalisee:!!t.cassePersonnalisee}: {id:'',nom:'',prenom:'',complement:'',cassePersonnalisee:false});});
   $('logement-edit').addEventListener('change',()=>editHousing($('logement-edit').value));
   $('reference-category').addEventListener('change',()=>{const f=$('reference-form');f.elements.id.value='';f.elements.label.value='';f.elements.actif.checked=true;renderReferences();});
   $('reference-edit').addEventListener('change',()=>{const f=$('reference-form'),r=ReferentielV2.references(loaded.state)[f.elements.category.value].find(r=>r.id===$('reference-edit').value);fill(f,r || {id:'',label:'',actif:true});});
@@ -132,7 +133,7 @@
   $('bail-filter').addEventListener('change',renderBaux);
   const focusForm=id=>$(id).scrollIntoView({behavior:'smooth',block:'start'});
   $('tenant-add').addEventListener('click',()=>{$('locataire-form').reset();$('tenant-edit').value='';focusForm('locataire-form');});
-  $('tenant-modify').addEventListener('click',()=>{const t=loaded?.state.locataires.find(t=>t.id===selectedTenant);if(!t)return message('Sélectionnez un locataire dans le tableau.');fill($('locataire-form'),{...t,cassePersonnalisee:!!t.cassePersonnalisee});$('tenant-edit').value=t.id;focusForm('locataire-form');});
+  $('tenant-modify').addEventListener('click',()=>{const t=loaded?.state.locataires.find(t=>t.id===selectedTenant);if(!t)return message('Sélectionnez un locataire dans le tableau.');fill($('locataire-form'),{...t,prenom:t.prenom || '',cassePersonnalisee:!!t.cassePersonnalisee});$('tenant-edit').value=t.id;focusForm('locataire-form');});
   $('tenant-modify').after(button('Modifier entrée / sortie / caution',()=>{const b=loaded?.state.baux.find(b=>b.locataireId===selectedTenant && b.statut==='actif');if(!b)return message('Sélectionnez un locataire ayant un bail actif.');$('bail-filter').value=b.logementId;renderBaux();setBailForm(b);focusForm('bail-form');}));
   $('tenant-delete').addEventListener('click',()=>guarded(async()=>{const t=loaded?.state.locataires.find(t=>t.id===selectedTenant);if(!t)throw Error('Sélectionnez un locataire.');if(loaded.state.baux.some(b=>b.locataireId===t.id && b.statut==='actif'))throw Error('Terminez d’abord le bail et renseignez sa date de sortie. Le locataire restera inactif et son historique sera conservé.');if(!confirm('Archiver '+t.nom+' ? Son historique restera conservé.'))return;await write({action:'archiver',data:{entity:'locataires',id:t.id}});selectedTenant='';}));
   $('housing-add').addEventListener('click',()=>{editHousing();focusForm('logement-form');});

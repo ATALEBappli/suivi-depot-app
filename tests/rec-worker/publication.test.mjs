@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {createRelease,verifyRelease,target,releaseConfig} from '../../rec-worker/release.mjs';
 import {publish,gate,checkSettings,cloudflareRead,verifyPublic,runDeployment,cloudflareReadErrorCode,checkLogSettings} from '../../rec-worker/publish.mjs';
 import {hex} from '../../rec-server/security.mjs';
-const sha='a'.repeat(40),token='FICTITIOUS_TOKEN_TEST_ONLY';
+const sha=JSON.parse(readFileSync(new URL('../../rec-server/public/manifest.json',import.meta.url))).sourceSha,token='FICTITIOUS_TOKEN_TEST_ONLY';
 function candidate(){const root=mkdtempSync(tmpdir()+'/rec-publication-');mkdirSync(root+'/compiled');writeFileSync(root+'/compiled/worker.js','// Fictitious compiled script for integrity tests only.\n'.repeat(5));const out=root+'/release',receipt=createRelease({bundle:root+'/compiled',publicDirectory:new URL('../../rec-server/public',import.meta.url).pathname,output:out,sourceSha:sha});return {root,out,receipt};}
 function env(hash){return {GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_REF:'refs/heads/main',GITHUB_REPOSITORY:target.repository,GITHUB_SHA:sha,GITHUB_WORKFLOW_SHA:sha,REC_PUBLICATION_CONFIRMED:'true',REC_RELEASE_HASH:hash,CLOUDFLARE_API_TOKEN:token};}
 const bindings=()=>[...Object.entries(releaseConfig().vars).map(([name,text])=>({name,text,type:'plain_text'})),{name:'REC_AUTH',type:'durable_object_namespace',class_name:'RecAuth',namespace_id:'fictitious-namespace'},{name:'ASSETS',type:'assets'}];

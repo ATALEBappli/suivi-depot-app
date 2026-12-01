@@ -6,7 +6,7 @@ import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createRelease,verifyRelease,releaseErrorCode} from '../../rec-worker/release.mjs';
-const repo=fileURLToPath(new URL('../../',import.meta.url)),sha='f'.repeat(40),publicDirectory=resolve(repo,'rec-server/public');
+const repo=fileURLToPath(new URL('../../',import.meta.url)),sha=JSON.parse(readFileSync(resolve(repo,'rec-server/public/manifest.json'))).sourceSha,publicDirectory=resolve(repo,'rec-server/public');
 test('régression run 44275974989 : outdir relatif résolu par Wrangler depuis config, absolu commun au packager',()=>{
  const root=mkdtempSync(tmpdir()+'/rec-release-path-'),workspace=root+'/workspace avec espaces',configDir=workspace+'/config';mkdirSync(configDir,{recursive:true});mkdirSync(workspace+'/work');
  const config=JSON.parse(readFileSync(repo+'/rec-worker/wrangler.jsonc'));config.main=repo+'/rec-worker/worker.mjs';config.assets.directory=publicDirectory;

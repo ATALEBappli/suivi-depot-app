@@ -24,17 +24,13 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: ATALEBappli/suivi-depot-demo
-          ref: 8cee35c60b77ee4cd01960990c4ad937cf52d2d9
-          path: work/rec-frontend
-          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
       - run: npm ci --prefix rec-worker
-      - run: node rec-worker/prepare.mjs work/rec-frontend 8cee35c60b77ee4cd01960990c4ad937cf52d2d9
+      - run: git diff --exit-code HEAD && node rec-worker/prepare.mjs "$SOURCE_SHA"
+        env:
+          SOURCE_SHA: ${{ github.workflow_sha }}
       - run: node --test tests/rec-automation/*.test.mjs tests/rec-server/*.test.mjs tests/rec-worker/*.test.mjs
       - run: node scripts/check-js.mjs && git diff --exit-code && git diff --check
       - name: Compiler sans secret et sans publication
