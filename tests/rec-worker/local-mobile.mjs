@@ -88,7 +88,8 @@ try{for(const width of [1440,390,320]){
   const dateFits=await value('operationDate').evaluate(input=>{
    const date=input.getBoundingClientRect();
    const label=input.parentElement.getBoundingClientRect();
-   return date.left>=label.left-1 && date.right<=label.right+1 && label.scrollWidth<=label.clientWidth+1;
+   const form=input.form.getBoundingClientRect();
+   return date.left>=Math.max(label.left,form.left)-1 && date.right<=Math.min(label.right,form.right)+1;
   });
   assert.equal(dateFits,true,'Le champ Date doit tenir dans son libellé et son formulaire à '+width+' px');
   if(unit)await value('unit').selectOption(unit);
