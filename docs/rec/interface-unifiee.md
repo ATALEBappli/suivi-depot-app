@@ -142,7 +142,7 @@ orchestrateur existants conservés ; aucun test ne contacte Google.
     node --test tests/rec-automation/*.test.mjs tests/rec-server/*.test.mjs
     node tests/rec-server/browser.mjs
 
-Le navigateur utilise par défaut /workspace/suivi-depot-demo (ou REC_FRONT_DIR).
+Le test navigateur assemble le frontend depuis le dépôt principal et sert la version statique depuis `rec-frontend/`.
 OAuth, Cloud Run, Apps Script et Sheets y sont remplacés par des services locaux.
 Parcours desktop et 390px : connexion complète, aperçu CSV 12 lignes / 220000 DA,
 refus d'import V2 inactive, activation exclusivement dans la fixture en mémoire,

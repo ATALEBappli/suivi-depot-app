@@ -1,4 +1,4 @@
-// Interface mobile locale : vrais assets + vraie authentification SQLite ; stockage Google simulé.
+// Interface locale : vrais assets + vraie authentification SQLite ; stockage Google simulé.
 import {createRequire} from 'node:module';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -9,8 +9,8 @@ const origin='https://rec-fictif.compte-fictif.workers.dev',password='Fictitious
 const w=await localWorker({cfg:{base:origin},site:new URL('../../rec-server/public',import.meta.url).pathname,productionEnv:env});
 const browser=await chromium.launch({headless:true,executablePath:process.env.REC_CHROMIUM_PATH || '/usr/bin/chromium',args:['--no-sandbox']});
 let business=false,revision=0,failWrite=false;const writeAttempts=[];const transactions=[],units=Array.from({length:12},(_,i)=>({num:String(i+1).padStart(2,'0'),type:['F2','F3','F4'][i%3],locataire:'FICTIF '+(i+1),loyer:i===11?22000:18000})),categories=[{id:'loyer',activity:'depot',label:'Loyer',subcategories:[]},{id:'caution',activity:'depot',label:'Caution',subcategories:[]},{id:'travaux',activity:'headm',label:'Travaux',subcategories:['Peinture']},{id:'entretien',activity:'charges',label:'Entretien',subcategories:[]},{id:'divers',activity:'famille',label:'Divers',subcategories:[]}];
-try{for(const width of [390,320]){
- const context=await browser.newContext({viewport:{width,height:844},isMobile:true,hasTouch:true}),page=await context.newPage(),errors=[];
+try{for(const width of [1440,390,320]){
+ const context=await browser.newContext({viewport:{width,height:844},isMobile:width<600,hasTouch:width<600}),page=await context.newPage(),errors=[];
  page.on('pageerror',e=>errors.push(e.message));
  await page.route('**/*',async route=>{const req=route.request();assert.equal(new URL(req.url()).origin,origin,'Aucun appel réseau externe');
   const opts={method:req.method(),headers:await req.allHeaders(),...(req.postData()?{body:req.postData()}:{} )};
@@ -124,5 +124,5 @@ try{for(const width of [390,320]){
  await value('filterDirection').selectOption('out');
  assert.equal(await page.locator('#view tbody tr').count(),4);
  assert.deepEqual(errors,[]);
- await page.getByRole('button',{name:'Déconnexion',exact:true}).click();await page.locator('#login').waitFor({state:'visible'});await context.close();business=false;transactions.length=0;console.log('Mobile Chromium '+width+' px : connexion SQLite, backend OFF, formulaire, aperçu, journal simulé, synthèse, déconnexion OK.');
+ await page.getByRole('button',{name:'Déconnexion',exact:true}).click();await page.locator('#login').waitFor({state:'visible'});await context.close();business=false;transactions.length=0;console.log('Chromium '+width+' px : connexion SQLite, backend OFF, formulaire, aperçu, journal simulé, synthèse, déconnexion OK.');
  }}finally{await browser.close();await w.close();}
