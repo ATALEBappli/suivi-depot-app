@@ -71,6 +71,8 @@ test('la référence V2 fournit nom, prénom et bail ; une caution peut être re
  assert.equal(data.rentals[0].loyers[0].montant,10000);
  assert.equal(data.rentals[0].caution,9000);
  assert.equal(data.rentals[0].etage,'RDC');
+ assert.equal(data.rentals.length,12);
+ assert.equal(data.rentals.find(u=>u.num==='06').locataire,'LOCATAIRE FICTIF 6');
  assert.equal(signed(r,{action:'rec.reference'},'reader').units.length,12);
  const {period,...generic}=tx;
  const transaction={...generic,category:'caution',direction:'out',unit:'05',bailId:bail.id};
@@ -85,6 +87,7 @@ test('une nouvelle demande ne peut pas réenregistrer le même loyer, et la repr
  assert.equal(signed(r,body,'manager').ok,true);
  assert.equal(signed(r,{action:'finance.preview',transaction:tx},'manager').error,'DUPLICATE_RENT');
  assert.equal(signed(r,{...body,requestId:'loyer-fictif-2'},'manager').error,'DUPLICATE_RENT');
+ assert.equal(signed(r,{action:'finance.preview',transaction:{...tx,amount:5000}},'manager').ok,true);
  const data=signed(r,{action:'finance.read'});
  assert.equal(signed(r,{action:'finance.configure',expectedRevision:data.revision,requestId:'catalogue-fictif-3',categories:data.categories.filter(c=>c.id!=='loyer')}).ok,true);
  assert.equal(signed(r,body,'manager').replayed,true);

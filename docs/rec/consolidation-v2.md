@@ -33,7 +33,8 @@ global du bundle. Le serveur historique peut encore lire un ancien manifeste
    y sont déjà autorisées. Le Paramétrage logements et locataires nécessite
    l'activation V2 existante. Si l'une de ces conditions manque, une intervention
    distincte doit être autorisée. Le parcours de saisie utilise la liste historique
-   tant que le référentiel V2 est désactivé ou vide.
+   tant que le référentiel V2 est désactivé ou vide. Si le référentiel V2 ne
+   couvre qu’une partie des logements, la liste historique complète les autres.
 3. Après validation explicite, faire préparer et publier le bundle par le workflow
    manuel sur `main`, avec la confirmation du Worker existant et la protection
    GitHub de l'environnement REC. Les comptes locaux et les secrets restent en place.

@@ -40,7 +40,7 @@ try{for(const width of [390,320]){
  await page.goto(origin);await page.locator('#login-form [name=username]').fill('admin-mobile');await page.locator('#login-form [name=password]').fill(password);await page.getByRole('button',{name:'Se connecter',exact:true}).click();await page.locator('#workspace').waitFor({state:'visible'});await page.getByText('Le stockage REC est désactivé.',{exact:false}).first().waitFor();
  assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0);
  await page.getByRole('button',{name:'Paramétrage',exact:true}).click();await page.getByRole('button',{name:'Utilisateurs',exact:true}).click();await page.getByRole('heading',{name:'Utilisateurs',exact:true}).waitFor();
- business=true;await page.reload();await page.locator('table').first().waitFor();assert.match(await page.locator('#identity').textContent(),/admin-mobile/);
+ business=true;await page.reload();await page.getByText('Entrées :',{exact:false}).waitFor();assert.match(await page.locator('#identity').textContent(),/admin-mobile/);
  await page.getByRole('button',{name:'Paramétrage',exact:true}).click();
  await page.locator('details.housing-current summary').click();
  await page.getByRole('heading',{name:'Liste actuelle des locataires',exact:true}).waitFor();
@@ -90,7 +90,14 @@ try{for(const width of [390,320]){
   if(subcategory)await value('subcategory').selectOption(subcategory);
   assert.equal(await assertion(),true);
   await click('Prévisualiser');
-  await page.getByRole('heading',{name:'Prévisualisation — TEST REC'}).waitFor();
+  const preview=page.getByRole('heading',{name:'Prévisualisation — TEST REC'});
+  await preview.waitFor();
+  if(subcategory){
+   await value('amount').fill('1200');
+   await preview.waitFor({state:'hidden'});
+   await click('Prévisualiser');
+   await preview.waitFor();
+  }
   if(unit)assert.match(await page.locator('#view').textContent(),new RegExp('FICTIF '+Number(unit)));
   const count=transactions.length;
   const confirm=page.getByRole('button',{name:'Confirmer l’enregistrement de TEST',exact:true});

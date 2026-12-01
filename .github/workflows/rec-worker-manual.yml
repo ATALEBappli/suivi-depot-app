@@ -31,7 +31,7 @@ jobs:
       - run: git diff --exit-code HEAD && node rec-worker/prepare.mjs "$SOURCE_SHA"
         env:
           SOURCE_SHA: ${{ github.workflow_sha }}
-      - run: node --test tests/rec-automation/*.test.mjs tests/rec-server/*.test.mjs tests/rec-worker/*.test.mjs
+      - run: node --test rec-frontend/tests/*.test.mjs tests/rec-automation/*.test.mjs tests/rec-server/*.test.mjs tests/rec-worker/*.test.mjs
       - run: node scripts/check-js.mjs && git diff --exit-code && git diff --check
       - name: Compiler sans secret et sans publication
         env:

@@ -199,7 +199,7 @@ function _recFinanceRentals_(){
  if(!_v2Enabled_())return legacy();
  const {state}=_v2Load_();
  if(!state.logements.length)return legacy();
- return state.baux.flatMap(b=>{
+ const projected=state.baux.flatMap(b=>{
   const l=state.logements.find(l=>l.id===b.logementId);
   const t=state.locataires.find(t=>t.id===b.locataireId);
   if(!l || !t)return [];
@@ -207,6 +207,8 @@ function _recFinanceRentals_(){
    bailId:b.id,actif:l.actif,arrivee:b.arrivee,depart:b.depart,caution:b.cautionPrevue,
    loyers:state.loyers.filter(r=>r.bailId===b.id).sort((a,b)=>(b.effet || '').localeCompare(a.effet || ''))}];
  });
+ const configured=new Set(state.logements.map(l=>l.numero));
+ return [...projected,...legacy().filter(u=>!configured.has(u.num))];
 }
 function _recFinanceInput_(input){
  return JSON.stringify(Object.fromEntries(Object.keys(input).sort().map(key=>[key,input[key]])));
@@ -245,11 +247,12 @@ function _recFinance_(body){
    const transaction=RecFinance.transaction(body.transaction,state.categories,_recReference_().units);
    return _recFinanceAppend_(body,state,{kind:'transaction',transaction});
   }
-  const units=['loyer','caution'].includes(body.transaction?.category)?_recFinanceRentals_():[];
+  const units=body.transaction?.activity==='depot' && ['loyer','caution'].includes(body.transaction.category)?_recFinanceRentals_():[];
   const eligible=units.filter(u=>u.actif!==false || (body.transaction.category==='caution' && body.transaction.direction==='out'));
   const transaction=RecFinance.transaction(body.transaction,state.categories,eligible);
   if(transaction.category==='loyer' && state.transactions.some(t=>t.category==='loyer' &&
-   t.unit===transaction.unit && t.period===transaction.period &&
+   t.unit===transaction.unit && t.period===transaction.period && t.operationDate===transaction.operationDate &&
+   t.amount===transaction.amount && t.payment===transaction.payment && t.description===transaction.description && t.subcategory===transaction.subcategory &&
    (t.bailId && transaction.bailId?t.bailId===transaction.bailId:t.tenant===transaction.tenant)))throw Error('DUPLICATE_RENT');
   const previewHash=_recHex_(JSON.stringify({revision:state.revision,transaction}));
   if(body.action==='finance.preview')return {ok:true,environment:'REC',testOnly:true,revision:state.revision,transaction,previewHash};

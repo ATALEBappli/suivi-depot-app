@@ -225,7 +225,7 @@ var RecFinance=(function(){
   ensure(Array.isArray(value) && value.length>0 && value.length<=100,'INVALID_CATALOG');const seen={};
   return value.map(c=>{ensure(c && /^[a-z][a-z0-9_-]{1,49}$/.test(c.id) && !seen[c.id] && activities.some(a=>a.id===c.activity),'INVALID_CATALOG');seen[c.id]=true;
    ensure(Array.isArray(c.subcategories) && c.subcategories.length<=30 && new Set(c.subcategories).size===c.subcategories.length,'INVALID_CATALOG');
-   if(['loyer','caution'].includes(c.id))ensure(c.activity==='depot','INVALID_CATALOG');
+   if(c.id==='loyer')ensure(c.activity==='depot','INVALID_CATALOG');
    const subcategories=c.subcategories.map(s=>text(s,80));ensure(new Set(subcategories).size===subcategories.length,'INVALID_CATALOG');
    return {id:c.id,activity:c.activity,label:text(c.label,80),subcategories};});
  }
@@ -234,11 +234,13 @@ var RecFinance=(function(){
   ensure(Object.keys(input).every(k=>['direction','activity','category','subcategory','operationDate','period','amount','payment','unit','bailId','description'].includes(k)),'INVALID_FINANCE');
   const c=categories.find(c=>c.id===input.category && c.activity===input.activity);
   ensure(c && ['in','out'].includes(input.direction) && ['cash','bank','card','cheque'].includes(input.payment),'INVALID_FINANCE');
-  ensure(typeof input.operationDate==='string' && /^\d{4}-\d{2}-\d{2}$/.test(input.operationDate) && new Date(input.operationDate).toISOString().slice(0,10)===input.operationDate,'INVALID_FINANCE');
+  ensure(typeof input.operationDate==='string' && /^\d{4}-\d{2}-\d{2}$/.test(input.operationDate),'INVALID_FINANCE');
+  const date=new Date(input.operationDate);
+  ensure(Number.isFinite(date.getTime()) && date.toISOString().slice(0,10)===input.operationDate,'INVALID_FINANCE');
   ensure(typeof input.amount==='number' && Number.isFinite(input.amount) && input.amount>0 && input.amount<=100000000 && Math.abs(input.amount*100-Math.round(input.amount*100))<0.000001,'INVALID_FINANCE');
   ensure(c.subcategories.length?c.subcategories.includes(input.subcategory):!input.subcategory,'INVALID_FINANCE');
   const result={environment:'REC',testOnly:true,direction:input.direction,activity:c.activity,category:c.id,subcategory:input.subcategory || '',operationDate:input.operationDate,amount:Math.round(input.amount*100)/100,payment:input.payment,description:input.description?text(input.description,300):''};
-  if(['loyer','caution'].includes(c.id)){
+  if(c.activity==='depot' && ['loyer','caution'].includes(c.id)){
    const rent=c.id==='loyer';
    ensure(rent?input.direction==='in' && typeof input.period==='string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(input.period):!input.period,'INVALID_FINANCE');
    const matches=units.filter(u=>u.num===input.unit && u.locataire && (!input.bailId || u.bailId===input.bailId) &&

@@ -37,7 +37,7 @@ const financeMessages={
  INVALID_FINANCE:'Vérifiez la date, le montant et les champs de l’opération.',
  INVALID_REFERENCE:'Le logement ou le bail ne correspond plus. Vérifiez le référentiel.',
  INVALID_CATALOG:'Vérifiez les libellés et les sous-catégories du catalogue.',
- DUPLICATE_RENT:'Un loyer est déjà enregistré pour ce logement, ce locataire et cette période.',
+ DUPLICATE_RENT:'Un loyer identique est déjà enregistré pour ce logement, ce locataire et cette période.',
  STALE_REVISION:'Les données ont changé. Actualisez avant de recommencer.',
  PREVIEW_CHANGED:'Le référentiel a changé. Refaites la prévisualisation.',
  IDEMPOTENCY_CONFLICT:'Cette demande correspond à un enregistrement différent. Vérifiez la synthèse.',
@@ -116,7 +116,7 @@ function entry(parent){
    amount.value=suggested>0?String(suggested):'';
   }
   function showRentals(){
-   const rent=category.value==='loyer',caution=category.value==='caution',refund=caution && direction.value==='out';
+   const rent=category.value==='loyer',caution=activity.value==='depot' && category.value==='caution',refund=caution && direction.value==='out';
    for(const control of [unit,tenant])toggle(control,rent || caution);
    toggle(period,rent);
    if(!rent && !caution)return;
