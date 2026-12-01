@@ -4,10 +4,11 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {localWorker} from './harness.mjs';
 import {passwordRecord} from '../../rec-worker/passwords.mjs';
-const {chromium}=createRequire(import.meta.url)('playwright');
+const {chromium,webkit}=createRequire(import.meta.url)('playwright');
 const origin='https://rec-fictif.compte-fictif.workers.dev',password='Fictitious mobile password 2026!',env={APP_ENV:'REC',REC_SERVER_URL:origin,REC_AUTH_MODE:'local',REC_BACKEND_ENABLED:'false',REC_BOOTSTRAP_ADMIN:JSON.stringify({id:randomUUID(),username:'admin-mobile',role:'admin',password:await passwordRecord(password)})};
 const w=await localWorker({cfg:{base:origin},site:new URL('../../rec-server/public',import.meta.url).pathname,productionEnv:env});
-const browser=await chromium.launch({headless:true,executablePath:process.env.REC_CHROMIUM_PATH || '/usr/bin/chromium',args:['--no-sandbox']});
+const useWebKit=process.env.REC_WEBKIT==='1';
+const browser=useWebKit?await webkit.launch():await chromium.launch({headless:true,executablePath:process.env.REC_CHROMIUM_PATH || '/usr/bin/chromium',args:['--no-sandbox']});
 let business=false,revision=0,failWrite=false;const writeAttempts=[];const transactions=[],units=Array.from({length:12},(_,i)=>({num:String(i+1).padStart(2,'0'),type:['F2','F3','F4'][i%3],locataire:'FICTIF '+(i+1),loyer:i===11?22000:18000})),categories=[{id:'loyer',activity:'depot',label:'Loyer',subcategories:[]},{id:'caution',activity:'depot',label:'Caution',subcategories:[]},{id:'travaux',activity:'headm',label:'Travaux',subcategories:['Peinture']},{id:'entretien',activity:'charges',label:'Entretien',subcategories:[]},{id:'divers',activity:'famille',label:'Divers',subcategories:[]}];
 try{for(const width of [1440,390,320]){
  const context=await browser.newContext({viewport:{width,height:844},isMobile:width<600,hasTouch:width<600}),page=await context.newPage(),errors=[];
@@ -84,6 +85,12 @@ try{for(const width of [1440,390,320]){
   await value('activity').selectOption(activity);
   await value('category').selectOption(category);
   await value('operationDate').fill('2026-11-20');
+  const dateFits=await value('operationDate').evaluate(input=>{
+   const date=input.getBoundingClientRect();
+   const label=input.parentElement.getBoundingClientRect();
+   return date.left>=label.left-1 && date.right<=label.right+1 && label.scrollWidth<=label.clientWidth+1;
+  });
+  assert.equal(dateFits,true,'Le champ Date doit tenir dans son libellé et son formulaire à '+width+' px');
   if(unit)await value('unit').selectOption(unit);
   if(period){await value('period').fill(period);assert.equal(await value('amount').inputValue(),'18000');}
   else await value('amount').fill('1000');
@@ -124,5 +131,5 @@ try{for(const width of [1440,390,320]){
  await value('filterDirection').selectOption('out');
  assert.equal(await page.locator('#view tbody tr').count(),4);
  assert.deepEqual(errors,[]);
- await page.getByRole('button',{name:'Déconnexion',exact:true}).click();await page.locator('#login').waitFor({state:'visible'});await context.close();business=false;transactions.length=0;console.log('Chromium '+width+' px : connexion SQLite, backend OFF, formulaire, aperçu, journal simulé, synthèse, déconnexion OK.');
+ await page.getByRole('button',{name:'Déconnexion',exact:true}).click();await page.locator('#login').waitFor({state:'visible'});await context.close();business=false;transactions.length=0;console.log((useWebKit?'WebKit ':'Chromium ')+width+' px : connexion SQLite, backend OFF, formulaire, aperçu, journal simulé, synthèse, déconnexion OK.');
  }}finally{await browser.close();await w.close();}
