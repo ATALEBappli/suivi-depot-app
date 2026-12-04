@@ -29,7 +29,7 @@ const api=body=>request('api',body);
 async function run(fn){try{notice();await fn();}catch(e){notice(e.message || 'Connexion indisponible.');}}
 function formSubmit(form,fn){form.addEventListener('submit',e=>{e.preventDefault();const button=form.querySelector('button[type="submit"]') || form.querySelector('button');if(button?.disabled)return;if(button)button.disabled=true;run(async()=>{try{await fn();}finally{if(button)button.disabled=false;}});});}
 function render(){ $('login').hidden=!!user;$('workspace').hidden=!user;if(!user){disconnectReferenceFrame();view.replaceChildren();csrf=null;$('identity').textContent='';return;} $('bootstrap').hidden=true;$('identity').textContent=user.username+' — '+labels[user.role];for(const b of $('nav').querySelectorAll('[data-view]'))b.hidden=b.dataset.view==='entry'?user.role==='reader':b.dataset.view==='settings'?user.role!=='admin':false;show('summary');}
-function table(parent,head,rows){const wrap=node('div',null,parent,{class:'scroll'}),t=node('table',null,wrap),h=node('tr',null,node('thead',null,t));head.forEach(x=>node('th',x,h));const b=node('tbody',null,t);rows.forEach(row=>{const tr=node('tr',null,b);row.forEach(x=>node('td',String(x ?? ''),tr));});}
+function table(parent,head,rows){const wrap=node('div',null,parent,{class:'scroll'}),t=node('table',null,wrap),h=node('tr',null,node('thead',null,t));head.forEach(x=>node('th',x,h));const b=node('tbody',null,t);rows.forEach(row=>{const tr=node('tr',null,b);row.forEach(x=>{const cell=node('td',x instanceof Node?null:String(x ?? ''),tr);if(x instanceof Node)cell.append(x);});});}
 const payments=[['cash','Espèces'],['bank','Virement'],['card','Carte'],['cheque','Chèque']];
 const directions=[['in','Entrée'],['out','Sortie']];
 const money=new Intl.NumberFormat('fr-FR',{maximumFractionDigits:2});
@@ -43,7 +43,19 @@ const financeMessages={
  IDEMPOTENCY_CONFLICT:'Cette demande correspond à un enregistrement différent. Vérifiez la synthèse.',
  COMMIT_TOO_LARGE:'La saisie dépasse la taille maximale autorisée.'
 };
-Object.assign(messages,financeMessages);
+Object.assign(messages,financeMessages,{
+ INVALID_SITE:'Choisissez un site actif et vérifiez que son nom est unique.',
+ SITE_IN_USE:'Ce bien possède déjà un historique locatif. Son site est verrouillé.',
+ INVALID_LOGEMENT:'Vérifiez le numéro du bien et son unicité sur ce site.',
+ INACTIVE_ENTITY:'Ce bien ou cette personne ne permet pas une nouvelle location.',
+ ACTIVE_LEASE_CONFLICT:'La disponibilité est incompatible avec une location existante.',
+ OVERLAPPING_BAILS:'Ce bien est déjà loué sur une partie de la période.',
+ INVALID_INTERVAL:'La date de départ doit suivre la date d’arrivée.',
+ INVALID_FINANCIAL_START:'Le début du suivi financier doit se situer dans la période de location.',
+ INVALID_RENT_EFFECT:'Choisissez une date d’effet à partir d’aujourd’hui et après la dernière révision.',
+ RENT_OUTSIDE_BAIL:'Vérifiez que les dates de loyer restent dans la période du bail.',
+ DUPLICATE_TENANT:'Cette personne existe déjà dans le référentiel.'
+});
 function setOptions(select,options,{blank}={}){
  const previous=select.value;
  select.replaceChildren();
@@ -58,46 +70,57 @@ function toggle(control,visible){
 const localDate=()=>new Date().toLocaleDateString('sv-SE');
 function summary(parent){
  node('h2','Synthèse REC',parent);
- node('p','Historique des opérations de test REC',parent);
+
  if(!enabled){node('p',messages.REC_BACKEND_DISABLED,parent);return;}
  run(async()=>{
-  const data=await api({action:'finance.read'});
-  const filters=node('form',null,parent,{class:'finance-filters'});
+  const source=field(parent,'source','Source','text',[['v2','Transactions TEST REC'],['v1','Transactions historiques réelles']]);
+  const content=node('div',null,parent);
+  let generation=0;
+  async function load(){
+  const current=++generation;content.replaceChildren();
+  const data=await api({action:'finance.read',multisite:true,...(source.value==='v1'?{source:'v1'}:{})});
+  if(current!==generation)return;
+  const filters=node('form',null,content,{class:'finance-filters'});
   filters.onsubmit=e=>e.preventDefault();
   const activity=field(filters,'filterActivity','Activité','text',[['','Toutes'],...data.activities.map(a=>[a.id,a.label])]);
+  const site=field(filters,'filterSite','Site','text',siteOptions(data.sites,true));
   const direction=field(filters,'filterDirection','Sens','text',[['','Tous'],...directions]);
   const period=field(filters,'filterPeriod','Mois de l’opération','month');
   period.required=false;
-  const results=node('article',null,parent);
+  const results=node('article',null,content);
   function refresh(){
    const transactions=data.transactions.filter(t=>(!activity.value || t.activity===activity.value) &&
-    (!direction.value || t.direction===direction.value) && (!period.value || t.operationDate.startsWith(period.value+'-')));
-   const total=direction=>transactions.reduce((s,t)=>s+(t.direction===direction?Math.round(t.amount*100):0),0);
+    (!site.value || site.value===(t.siteId ?? t.siteStatus ?? 'unknown')) && (!direction.value || t.direction===direction.value) && (!period.value || t.operationDate.startsWith(period.value+'-')));
+   const total=direction=>transactions.reduce((s,t)=>s+(t.direction===direction && Number.isFinite(t.amount)?Math.round(t.amount*100):0),0);
    results.replaceChildren();
    node('p',`Entrées : ${money.format(total('in')/100)} DA · Sorties : ${money.format(total('out')/100)} DA · Solde : ${money.format((total('in')-total('out'))/100)} DA`,results);
    if(!transactions.length){node('p','Aucune opération pour ces filtres.',results);return;}
-   table(results,['Date','Sens','Activité','Catégorie','Description','Montant (DA)'],transactions.slice().reverse().map(t=>[
-    t.operationDate,directions.find(([id])=>id===t.direction)?.[1],data.activities.find(a=>a.id===t.activity)?.label,
-    [data.categories.find(c=>c.id===t.category)?.label || t.category,t.subcategory].filter(Boolean).join(' / '),
-    [t.unit,t.tenant,t.period,t.description].filter(Boolean).join(' · '),money.format(t.amount)
+   table(results,['Site','Date','Sens','Activité','Catégorie','Description','Montant (DA)'],transactions.slice().reverse().map(t=>[
+    t.siteId?siteName(data.sites,t.siteId):t.siteStatus==='none'?'Sans site':'Site non déterminé',t.operationDate,directions.find(([id])=>id===t.direction)?.[1],data.activities.find(a=>a.id===t.activity)?.label,
+    [t.categoryLabel || data.categories?.find(c=>c.id===t.category)?.label || t.category,t.subcategory].filter(Boolean).join(' / '),
+    [t.unit,t.tenant,t.period,t.description].filter(Boolean).join(' · '),Number.isFinite(t.amount)?money.format(t.amount):'—'
    ]));
   }
   filters.addEventListener('input',refresh);
   refresh();
+  }
+  source.onchange=()=>run(load);
+  await load();
  });
 }
 function entry(parent){
  node('h2','Saisie — TEST REC',parent);
  if(!enabled){node('p',messages.REC_BACKEND_DISABLED,parent);return;}
  run(async()=>{
-  const data=await api({action:'finance.read'});
+  const data=await api({action:'finance.read',multisite:true});
   const rentals=data.rentals ?? (await api({action:'rec.reference'})).units;
   const f=node('form',null,parent),fields=node('fieldset',null,f,{class:'finance-fields'});
   const direction=field(fields,'direction','Sens de l’opération','text',directions);
   const activity=field(fields,'activity','Activité','text',data.activities.map(a=>[a.id,a.label]));
+  const site=field(fields,'siteId','Site','text',[]);
   const category=field(fields,'category','Catégorie','text',[]);
   const sub=field(fields,'subcategory','Sous-catégorie','text',[]);
-  const unit=field(fields,'unit','Logement','text',[]);
+  const unit=field(fields,data.sites?'bienId':'unit','Bien','text',[]);
   const tenant=field(fields,'bailId','Locataire','text',[]);
   const period=field(fields,'period','Période du loyer','month');
   const date=field(fields,'operationDate','Date de l’opération','date');date.value=localDate();
@@ -107,40 +130,53 @@ function entry(parent){
   const submit=node('button','Prévisualiser',fields,{type:'submit'});
   const preview=node('article',null,parent);preview.hidden=true;
   let candidates=[],pending=null,version=0,writing=false;
+  const currentCategory=()=>data.categories.find(c=>c.id===category.value);
+  const behavior=()=>currentCategory()?.behavior || ({loyer:'rent',caution:'deposit'})[category.value];
+  const selectionKey=u=>data.sites?u.bienId:u.num;
   function showTenant(){
-   const matches=candidates.filter(u=>u.num===unit.value);
+   const matches=candidates.filter(u=>selectionKey(u)===unit.value);
    setOptions(tenant,matches.map(u=>[u.bailId || 'legacy',u.locataire+(matches.length>1 && u.depart?' — sortie '+u.depart:'')]),
     matches.length===1?{}:{blank:'Choisir un locataire'});
    const u=matches.find(u=>(u.bailId || 'legacy')===tenant.value);
-   const suggested=category.value==='loyer'?(u?.loyers?.find(l=>!l.effet || l.effet<=date.value)?.montant ?? u?.loyer):u?.caution;
+   const suggested=behavior()==='rent'?(u?.loyers?.find(l=>!l.effet || l.effet<=date.value)?.montant ?? u?.loyer):u?.caution;
    amount.value=suggested>0?String(suggested):'';
   }
   function showRentals(){
-   const rent=category.value==='loyer',caution=activity.value==='depot' && category.value==='caution',refund=caution && direction.value==='out';
+   const rent=behavior()==='rent',caution=behavior()==='deposit',refund=caution && direction.value==='out';
    for(const control of [unit,tenant])toggle(control,rent || caution);
    toggle(period,rent);
    if(!rent && !caution)return;
-   candidates=rentals.filter(u=>u.locataire && (u.actif!==false || refund) &&
+   candidates=rentals.filter(u=>u.locataire && (!data.sites || u.siteId===site.value) && (u.actif!==false && !['travaux','construction','indisponible'].includes(u.disponibilite) || refund) &&
     (!u.arrivee || u.arrivee<=date.value) && (!u.depart || date.value<u.depart || refund));
-   setOptions(unit,[...new Map(candidates.map(u=>[u.num,u.num+' — '+u.type]))].sort(([a],[b])=>a.localeCompare(b)),
-    {blank:'Choisir un logement'});
+   setOptions(unit,[...new Map(candidates.map(u=>[selectionKey(u),u.num+' — '+u.type]))].sort(([a],[b])=>a.localeCompare(b)),
+    {blank:'Choisir un bien'});
    showTenant();
   }
+  let eligibleSubs=[];
+  const permits=(sense)=>!sense || sense==='both' || sense===direction.value;
   function showCategory(){
    const c=data.categories.find(c=>c.id===category.value);
-   setOptions(sub,(c?.subcategories ?? []).map(s=>[s,s]),{blank:'Choisir une sous-catégorie'});
+   eligibleSubs=(c?.subcategories ?? []).filter(s=>typeof s==='string' || s.active && permits(s.sense)).sort((a,b)=>(a.order ?? 0)-(b.order ?? 0));
+   setOptions(sub,eligibleSubs.map(s=>typeof s==='string'?[s,s]:[s.id,s.label]),{blank:'Choisir une sous-catégorie'});
    toggle(sub,Boolean(c?.subcategories.length));
    amount.value='';
-   submit.disabled=!c;
+   submit.disabled=!c || Boolean(c.subcategories.length && !eligibleSubs.length);
    showRentals();
   }
   function showActivity(){
-   setOptions(category,data.categories.filter(c=>c.activity===activity.value && (c.id!=='loyer' || direction.value==='in'))
+   const a=data.activities.find(a=>a.id===activity.value);
+   const options=(data.sites ?? []).filter(s=>s.actif).map(s=>[s.id,s.nom]);
+   toggle(site,Boolean(data.sites));
+   if(a?.siteId){setOptions(site,[[a.siteId,siteName(data.sites,a.siteId)]]);site.value=a.siteId;site.disabled=true;}
+   else{setOptions(site,options,{blank:a?.siteRequired?'Choisir un site':'Sans site'});site.required=Boolean(a?.siteRequired);}
+   setOptions(category,data.categories.filter(c=>c.activity===activity.value && c.active!==false && permits(c.sense) &&
+    ((c.behavior || c.id)!=='rent' && c.id!=='loyer' || direction.value==='in')).sort((a,b)=>(a.order ?? 0)-(b.order ?? 0))
     .map(c=>[c.id,c.label]),{blank:'Choisir une catégorie'});
    showCategory();
   }
   direction.onchange=activity.onchange=showActivity;
   category.onchange=showCategory;
+  site.onchange=showRentals;
   unit.onchange=tenant.onchange=showTenant;
   date.onchange=showRentals;
   showActivity();
@@ -151,6 +187,10 @@ function entry(parent){
    if(writing || pending || !category.value)return;
    const current=version,transaction=Object.fromEntries(new FormData(f));
    transaction.amount=Number(transaction.amount);
+   if(data.sites)transaction.siteId=site.value;
+   if(eligibleSubs.some(s=>typeof s!=='string' && s.id===transaction.subcategory)){
+    transaction.subcategoryId=transaction.subcategory;delete transaction.subcategory;
+   }
    if(transaction.bailId==='legacy')delete transaction.bailId;
    const result=await api({action:'finance.preview',transaction});
    if(current!==version || !parent.isConnected)return;
@@ -160,7 +200,7 @@ function entry(parent){
    const t=result.transaction;
    table(preview,['Champ','Valeur'],[
     ['Sens',directions.find(([id])=>id===t.direction)?.[1]],['Activité',data.activities.find(a=>a.id===t.activity)?.label],
-    ['Catégorie',category.selectedOptions[0].textContent],['Sous-catégorie',t.subcategory],['Logement',t.unit],['Locataire',t.tenant],
+    ['Site',t.siteId && siteName(data.sites,t.siteId)],['Catégorie',category.selectedOptions[0].textContent],['Sous-catégorie',t.subcategory],['Bien',t.unit],['Locataire',t.tenant],
     ['Période',t.period],['Date',t.operationDate],['Mode de paiement',payments.find(([id])=>id===t.payment)?.[1]],
     ['Description',t.description],['Montant',money.format(t.amount)+' DA']
    ].filter(([,value])=>value));
@@ -184,104 +224,374 @@ function entry(parent){
   });
  });
 }
+function action(parent,label,fn,attrs={}){
+ const b=node('button',label,parent,{type:'button',...attrs});b.onclick=fn;return b;
+}
+const siteName=(sites,id)=>(sites ?? []).find(s=>s.id===id)?.nom ?? id;
+const siteOptions=(sites,financial=false)=>[['','Tous'],...(sites ?? []).map(s=>[s.id,s.nom]),
+ ...(financial?[['none','Sans site'],['unknown','Site non déterminé']]:[])];
+function editDialog(title,build,save,confirmLabel='Enregistrer'){
+ const dialog=node('dialog',null,view);
+ dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+ node('h3',title,dialog);
+ const form=node('form',null,dialog);
+ const read=build(form);
+ const status=node('p','',form,{role:'alert'});
+ const submit=save?node('button',confirmLabel,form,{type:'submit'}):null;
+ const cancel=action(form,save?'Annuler':'Fermer',()=>dialog.close());
+ let attempt=null;
+ if(save)form.addEventListener('submit',async e=>{
+  e.preventDefault();
+  if(submit.disabled)return;
+  status.textContent='';
+  submit.disabled=cancel.disabled=true;
+  const guard=e=>e.preventDefault();
+  dialog.addEventListener('cancel',guard);
+  try{
+   const data=read(), key=JSON.stringify(data);
+   if(attempt?.key!==key)attempt={key,requestId:crypto.randomUUID()};
+   await save(data,attempt.requestId);
+   dialog.close();
+  }catch(e){status.textContent=e.message;}
+  finally{submit.disabled=cancel.disabled=false;dialog.removeEventListener('cancel',guard);}
+ });
+ dialog.showModal();
+}
+const yesNo=[['true','Actif'],['false','Inactif']];
+const senses=[['both','Entrée et sortie'],...directions];
+function input(form,name,label,value='',type='text',options,optional=false){
+ const control=field(form,name,label,type,options);control.value=value ?? '';control.required=!optional;return control;
+}
+function numeric(form,name,label,value,optional=false){
+ const control=input(form,name,label,value,'number',null,optional);control.min='0';control.step='.01';return control;
+}
 function configureCategories(parent){
  run(async()=>{
-  const data=await api({action:'finance.read'});
-  const f=node('form',null,parent);
-  node('h3','Catégories et sous-catégories',f);
-  const chosen=field(f,'catalogActivity','Activité','text',data.activities.map(a=>[a.id,a.label]));
-  const list=node('div',null,f);
-  const rows=structuredClone(data.categories);
-  function add(row){rows.push(row);renderRows();}
-  function renderRows(){
-   list.replaceChildren();
-   for(const c of rows.filter(c=>c.activity===chosen.value)){
-    const card=node('fieldset',null,list,{class:'category-row'});
-    const name=field(card,'catalogLabel','Libellé');name.value=c.label;name.maxLength=80;
-    const sub=node('textarea',c.subcategories.join('\n'),node('label','Sous-catégories (une par ligne)',card),{rows:'3'});
-    name.oninput=()=>{c.label=name.value;};
-    sub.oninput=()=>{c.subcategories=sub.value.split('\n').map(s=>s.trim()).filter(Boolean);};
-    node('button','Retirer la catégorie',card,{type:'button'}).onclick=()=>{rows.splice(rows.indexOf(c),1);renderRows();};
+  async function load(){
+   const data=await api({action:'finance.read',multisite:true});
+   const previous=[...parent.querySelectorAll('details[open]')].map(e=>e.dataset.branch);
+   parent.replaceChildren();
+   const persist=async (change,requestId)=>{
+    await api({action:'finance.configure',...change,requestId,expectedRevision:data.revision});
+    await run(load);
+   };
+   const categoryEdit=(activity,c)=>editDialog(c?'Modifier la catégorie':'Ajouter une catégorie',form=>{
+    const label=input(form,'label','Libellé',c?.label);label.maxLength=80;
+    const sense=input(form,'sense','Sens autorisé',c?.sense ?? 'both','text',senses);
+    const order=input(form,'order','Ordre',c?.order ?? 0,'number');
+    const behavior=activity.rental?input(form,'behavior','Comportement locatif',c?.behavior || ({loyer:'rent',caution:'deposit'})[c?.id] || '',
+     'text',[['','Aucun'],['rent','Loyer'],['deposit','Caution']],true):null;
+    if(behavior && ['loyer','caution'].includes(c?.id))behavior.disabled=true;
+    const id=c?.id || 'cat-'+crypto.randomUUID();
+    return ()=>({category:{...c,id,activity:activity.id,label:label.value,active:c?.active!==false,sense:sense.value,order:Number(order.value),
+     behavior:behavior?.value || '',subcategories:c?.subcategories ?? []}});
+   },persist);
+   const subEdit=(c,sub)=>editDialog(sub?'Modifier la sous-catégorie':'Ajouter une sous-catégorie',form=>{
+    const existing=typeof sub==='string'?{label:sub}:sub;
+    const label=input(form,'label','Libellé',existing?.label);label.maxLength=80;
+    const sense=input(form,'sense','Sens autorisé',existing?.sense ?? 'both','text',senses);
+    const order=input(form,'order','Ordre',existing?.order ?? 0,'number');
+    const id=existing?.id || 'sub-'+crypto.randomUUID();
+    return ()=>({category:{...c,subcategories:[...c.subcategories.filter(s=>s!==sub),{id,label:label.value,
+     legacyLabel:typeof sub==='string'?sub:existing?.legacyLabel,active:existing?.active!==false,sense:sense.value,order:Number(order.value)}]}});
+   },persist);
+   const toggleItem=(c,sub)=>editDialog((sub?.active===false || !sub && c.active===false?'Réactiver':'Désactiver')+' '+(sub?.label ?? sub ?? c.label),
+    form=>{node('p','Confirmer le changement de disponibilité pour la saisie.',form);
+     const id='sub-'+crypto.randomUUID();
+     return ()=>({category:sub?{...c,subcategories:c.subcategories.map(s=>s!==sub?s:typeof s==='string'?
+       {id,label:s,legacyLabel:s,active:false,sense:'both',order:0}:{...s,active:!s.active})}:{...c,active:c.active===false}});
+    },persist);
+   function activityEdit(a){
+    editDialog(a?'Modifier l’activité locative':'Ajouter une activité locative',form=>{
+     const label=input(form,'label','Libellé',a?.label);label.maxLength=80;
+     const sites=(data.sites ?? []).filter(s=>s.actif || s.id===a?.siteId);
+     const site=input(form,'site','Site',a?.siteId ?? sites[0]?.id,'text',sites.map(s=>[s.id,s.nom]));site.disabled=Boolean(a);
+     const id=a?.id || 'act-'+crypto.randomUUID();
+     return ()=>({activity:{id,label:label.value,siteId:site.value}});
+    },persist);
    }
-   for(const standard of data.defaultCategories ?? []){
-    if(standard.activity===chosen.value && !rows.some(c=>c.id===standard.id)){
-     node('button','Ajouter '+standard.label,list,{type:'button'}).onclick=()=>add(structuredClone(standard));
+   action(parent,'Ajouter une activité locative',()=>activityEdit());
+   for(const a of data.activities){
+    const branch=node('details',null,parent,{'data-branch':a.id});branch.open=previous.includes(a.id);
+    node('summary',a.label,branch);
+    if(!['depot','headm-locatif','headm','charges','famille'].includes(a.id))action(branch,'Modifier l’activité',()=>activityEdit(a));
+    action(branch,'Ajouter une catégorie',()=>categoryEdit(a));
+    for(const c of data.categories.filter(c=>c.activity===a.id).sort((a,b)=>(a.order ?? 0)-(b.order ?? 0))){
+     const children=node('details',null,branch,{'data-branch':c.id});children.open=previous.includes(c.id);
+     node('summary',c.label+(c.active===false?' · Inactive':''),children);
+     action(children,'✎',()=>categoryEdit(a,c),{'aria-label':'Modifier '+c.label});
+     action(children,c.active===false?'Réactiver':'Désactiver',()=>toggleItem(c));
+     action(children,'Ajouter une sous-catégorie',()=>subEdit(c));
+     for(const sub of [...c.subcategories].sort((a,b)=>(a.order ?? 0)-(b.order ?? 0))){
+      const label=sub.label ?? sub;
+      const line=node('p',label+(sub.active===false?' · Inactive':''),children);
+      action(line,'✎',()=>subEdit(c,sub),{'aria-label':'Modifier '+label});
+      action(line,sub.active===false?'Réactiver':'Désactiver',()=>toggleItem(c,sub));
+     }
     }
    }
   }
-  chosen.onchange=renderRows;
-  node('button','Ajouter une catégorie',f,{type:'button'}).onclick=()=>add({
-   id:'cat-'+crypto.randomUUID(),activity:chosen.value,label:'',subcategories:[]
-  });
-  node('button','Enregistrer les catégories',f,{type:'submit'});
-  renderRows();
-  let save=null;
-  formSubmit(f,async()=>{
-   const categories=rows.map(c=>({...c,label:c.label.trim()}));
-   if(categories.some(c=>!c.label))throw Error('Renseignez le libellé de chaque catégorie.');
-   const payload=JSON.stringify(categories);
-   if(save?.payload!==payload)save={payload,requestId:crypto.randomUUID()};
-   const result=await api({action:'finance.configure',categories,expectedRevision:data.revision,requestId:save.requestId});
-   data.revision=result.revision;save=null;
-   notice('Catégories enregistrées.');
-  });
+  await load();
  });
 }
-function users(parent=view){const panel=node('article',null,parent);node('h3','Utilisateurs',panel);run(async()=>{const result=await request('users',{action:'list'});table(panel,['Identifiant','Rôle','Actif'],result.users.map(u=>[u.username,labels[u.role],u.active?'Oui':'Non']));});const f=node('form',null,panel);node('p','Pour modifier un compte, renseignez son identifiant existant. Toute modification révoque ses sessions.',f);field(f,'username','Identifiant');field(f,'role','Rôle','text',Object.entries(labels));const active=field(f,'active','État','text',[['true','Actif'],['false','Désactivé']]);const password=field(f,'password','Nouveau mot de passe (15 caractères minimum)','password');password.required=false;password.autocomplete='new-password';const current=field(f,'currentPassword','Votre mot de passe administrateur','password');current.autocomplete='current-password';node('button','Enregistrer le compte',f,{type:'submit'});formSubmit(f,async()=>{await request('users',{action:'save',...Object.fromEntries(new FormData(f)),active:active.value==='true'});f.reset();notice('Compte enregistré. Ses anciennes sessions sont révoquées.');});}
-function settings(view){
- node('h2','Paramétrage',view);
- node('p','Choisissez une rubrique pour gérer les logements, les catégories ou les utilisateurs.',view);
- const tabs=node('nav',null,view,{class:'settings-tabs','aria-label':'Rubriques du paramétrage'});
- const panels={};let opened=false;
- for(const [key,label] of [['housing','Logements et locataires'],['categories','Catégories'],['users','Utilisateurs']]){
-  const button=node('button',label,tabs,{type:'button','data-panel':key,'aria-pressed':key==='housing'?'true':'false'});
-  const panel=node('section',null,view,{class:'settings-panel','data-panel':key});panel.hidden=key!=='housing';panels[key]=panel;
-  button.onclick=()=>{for(const b of tabs.querySelectorAll('button'))b.setAttribute('aria-pressed',String(b===button));for(const [name,section] of Object.entries(panels))section.hidden=name!==key;};
- }
- const housing=panels.housing;
- node('h3','Logements, locataires, locations et cautions',housing);
- if(!enabled)node('p',messages.REC_BACKEND_DISABLED,housing);
- else{
-  // L'ancienne liste reste consultable mais ne masque plus les tableaux V2 sur mobile.
-  const current=node('details',null,housing,{class:'housing-current'});
-  node('summary','Ancienne liste REC — lecture seule (ouvrir si nécessaire)',current);
-  node('h3','Liste actuelle des locataires',current);
-  node('p','Logements importés depuis la configuration REC. Liste en lecture seule ; le référentiel V2 ci-dessous est distinct.',current);
-  run(async()=>{
-   const result=await api({action:'rec.reference'});
-   const units=Array.isArray(result.units)?result.units:[];
-   node('p',`${units.length} logement(s) et locataire(s)`,current);
-   const counts={F2:0,F3:0,F4:0};
-   for(const u of units)if(Object.hasOwn(counts,u.type))counts[u.type]++;
-   const legend=node('div',null,current,{class:'tenant-legend','aria-label':'Nombre de logements par type'});
-   for(const type of ['F2','F3','F4'])node('span',`${type} : ${counts[type]}`,legend,{class:'tenant-count type-'+type.toLowerCase()});
-   node('p','Caution indicative par défaut : loyer mensuel − 2 000 DA. Elle n’est pas encore enregistrée. Dates non renseignées.',current,{class:'tenant-hint'});
-   const headings=['App','Type','Locataire','Loyer (DA)','Entrée','Sortie','Caution (DA)'];
-   const wrap=node('div',null,current,{class:'tenant-table-wrap'});
-   const listing=node('table',null,wrap,{class:'tenant-table'});
-   const head=node('tr',null,node('thead',null,listing));
-   for(const label of headings)node('th',label,head,{scope:'col'});
-   const body=node('tbody',null,listing);
-   for(const u of units){
-    const type=String(u.type || '').toUpperCase();
-    const tr=node('tr',null,body,{class:['F2','F3','F4'].includes(type)?'type-'+type.toLowerCase():''});
-    const rent=Number(u.loyer);
-    const money=n=>new Intl.NumberFormat('fr-FR',{maximumFractionDigits:2}).format(n);
-    const values=[u.num,type,u.locataire,Number.isFinite(rent)?money(rent):'—','—','—',Number.isFinite(rent)&&rent>=2000?money(rent-2000):'—'];
-    for(let i=0;i<headings.length;i++)node('td',String(values[i] ?? ''),tr,{'data-label':headings[i]});
-   }
+function configureSites(parent){
+ async function load(){
+  const data=await api({action:'v2.read'});
+  parent.replaceChildren();
+  const open=site=>editDialog(site?'Modifier le site':'Ajouter un site',form=>{
+   const name=input(form,'nom','Nom du site',site?.nom);
+   const active=input(form,'actif','État',String(site?.actif ?? true),'text',yesNo);
+   return ()=>{
+    if(site?.actif && active.value==='false' && !window.confirm('Désactiver ce site ? Son historique restera consultable.')){
+     throw Error('Désactivation annulée.');
+    }
+    return {id:site?.id,nom:name.value,actif:active.value==='true'};
+   };
+  },async (values,requestId)=>{
+   await api({action:'v2.write',command:{action:'site',data:values},requestId,expectedRevision:data.revision});
+   if(!values.actif)notice('Site désactivé. Ses données restent consultables.');
+   await run(load);
   });
-  // Le tableau historique n'est conservé qu'avant la migration explicite vers V2.
-  api({action:'v2.read'}).then(r=>{if(r.state?.logements?.length)current.hidden=true;}).catch(()=>{});
-  const frame=node('iframe',null,housing,{src:'/referentiel/index.html',title:'Référentiel V2'});
-  frame.addEventListener('load',()=>{frame.contentWindow.recReferenceRequest=async body=>api(body);expandReferenceFrame(frame);});
-  opened=true;
+  action(parent,'Ajouter un site',()=>open());
+  table(parent,['Site','État','Action'],data.state.sites.map(s=>[s.nom,s.actif?'Actif':'Inactif',
+   action(null,'✎',()=>open(s),{'aria-label':'Modifier '+s.nom})]));
  }
- if(opened)configureCategories(panels.categories);
- users(panels.users);
+ run(load);
+}
+function tabs(parent,items){
+ const navigation=node('nav',null,parent,{class:'settings-tabs','aria-label':'Rubriques'});
+ const body=node('section',null,parent);
+ const buttons=items.map(([label,render],index)=>action(navigation,label,()=>open(index),{'aria-pressed':'false'}));
+ function open(index){
+  disconnectReferenceFrame();
+  buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));
+  body.replaceChildren();items[index][1](body);
+ }
+ open(0);
+}
+function users(parent=view){const panel=node('article',null,parent);node('h3','Utilisateurs',panel);run(async()=>{const result=await request('users',{action:'list'});table(panel,['Identifiant','Rôle','Actif'],result.users.map(u=>[u.username,labels[u.role],u.active?'Oui':'Non']));});const f=node('form',null,panel);node('p','Pour modifier un compte, renseignez son identifiant existant. Toute modification révoque ses sessions.',f);field(f,'username','Identifiant');field(f,'role','Rôle','text',Object.entries(labels));const active=field(f,'active','État','text',[['true','Actif'],['false','Désactivé']]);const password=field(f,'password','Nouveau mot de passe (15 caractères minimum)','password');password.required=false;password.autocomplete='new-password';const current=field(f,'currentPassword','Votre mot de passe administrateur','password');current.autocomplete='current-password';node('button','Enregistrer le compte',f,{type:'submit'});formSubmit(f,async()=>{await request('users',{action:'save',...Object.fromEntries(new FormData(f)),active:active.value==='true'});f.reset();notice('Compte enregistré. Ses anciennes sessions sont révoquées.');});}
+function settings(parent){
+ node('h2','Paramétrage',parent);
+ tabs(parent,[
+  ['Catégories',body=>enabled?configureCategories(body):node('p',messages.REC_BACKEND_DISABLED,body)],
+  ['Sites',body=>enabled?configureSites(body):node('p',messages.REC_BACKEND_DISABLED,body)],
+  ['Utilisateurs',users]
+ ]);
+}
+function properties(parent){
+ node('h2','Biens et locataires',parent);
+ tabs(parent,[['Gestion locative',body=>rentalView(body,false)],['Historique locataires',body=>rentalView(body,true)]]);
+}
+const todayAtParis=()=>new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Paris'});
+const currentLease=(b,date)=> (!b.arrivee || b.arrivee<=date) && (!b.depart || date<b.depart);
+const formatMoney=value=>value===undefined || value===null?'—':money.format(value)+' DA';
+const availability={libre:'Disponible',construction:'En construction',travaux:'En travaux',indisponible:'Indisponible'};
+function rentalView(parent,history){
+ if(!enabled){node('p',messages.REC_BACKEND_DISABLED,parent);return;}
+ const filters=node('form',null,parent,{class:'finance-filters'});
+ const results=node('div',null,parent);
+ run(async()=>{
+  let ref=await api({action:'v2.read'});
+  if(!parent.isConnected)return;
+  let state=ref.state;
+  const legacyRows=async()=>{
+   if(history)return [];
+   const {units}=await api({action:'rec.reference'});
+   const covered=new Set(state.logements.filter(u=>(u.siteId || 'depot')==='depot').map(u=>u.numero));
+   return units.filter(u=>!covered.has(String(u.num).padStart(2,'0')));
+  };
+  let legacy=await legacyRows();
+  const site=field(filters,'site','Site','text',siteOptions(state.sites));
+  const query=history?field(filters,'query','Nom, prénom ou numéro du bien'):null;
+  const status=history?field(filters,'status','Statut','text',[['','Tous'],['current','En cours'],['ended','Terminée'],['future','À venir']]):null;
+  const type=history?field(filters,'type','Type','text',[['','Tous'],...[...new Set(state.logements.map(b=>b.type))].map(t=>[t,t])]):null;
+  const unitFilter=history?field(filters,'unit','Bien','text',[]):null;
+  const start=history?field(filters,'from','Période du','date'):null;
+  const end=history?field(filters,'to','Période au','date'):null;
+  filters.onsubmit=e=>e.preventDefault();
+  const canWrite=()=>user.role==='admin' && ref.canWrite;
+  const unitSite=u=>u.siteId || 'depot';
+  const unitLabel=u=>siteName(state.sites,unitSite(u))+' / '+u.numero;
+  const tenantLabel=t=>[t.prenom,t.nom].filter(Boolean).join(' ');
+  const command=async (command,requestId)=>{
+   await api({action:'v2.write',command,requestId,expectedRevision:ref.revision});
+   await run(async()=>{ref=await api({action:'v2.read'});state=ref.state;legacy=await legacyRows();refresh();parent.dispatchEvent(new Event('reference-updated'));});
+  };
+  function editUnit(u,commercial=false){
+   editDialog(u?'Détail du bien':commercial?'Ajouter un local commercial':'Ajouter un appartement',form=>{
+    const sites=state.sites.filter(s=>s.actif || u && s.id===unitSite(u));
+    const s=input(form,'siteId','Site',u?unitSite(u):site.value || sites[0]?.id,'text',sites.map(s=>[s.id,s.nom]));
+    s.disabled=Boolean(u && state.baux.some(b=>b.logementId===u.id));
+    const number=input(form,'numero','Numéro du bien',u?.numero);
+    const configured=(ref.references?.types.filter(t=>t.actif).map(t=>t.label) ?? ['F1','F2','F3','F4','Local',...state.logements.map(l=>l.type)]);
+    const types=[...new Set([...configured,u?.type].filter(t=>t && ((u?.type==='Local' || commercial)?t==='Local':t!=='Local')))];
+    const local=u?.type==='Local' || commercial;
+    const kind=local?input(form,'type','Type','Local','text',[['Local','Local']]):input(form,'type','Type',u?.type ?? 'F2');
+    if(!local){
+     kind.pattern='[Ff][1-9][0-9]*';kind.setAttribute('list','property-types');
+     const choices=node('datalist',null,form,{id:'property-types'});
+     for(const t of types)node('option',null,choices,{value:t});
+    }
+    const floors=[...new Set([...(ref.references?.etages.filter(t=>t.actif).map(t=>t.label) ?? []),u?.etage].filter(Boolean))];
+    const floor=input(form,'etage','Étage',u?.etage,'text',[['','—'],...floors.map(f=>[f,f])],true);
+    const available=input(form,'disponibilite','Disponibilité',u?.disponibilite ?? 'libre','text',Object.entries(availability));
+    const active=input(form,'actif','État de la fiche',String(u?.actif ?? true),'text',yesNo);
+    const rent=numeric(form,'loyerReference','Loyer de référence (DA)',u?.loyerReference,true);
+    if(u){
+     const lease=state.baux.find(b=>b.logementId===u.id && currentLease(b,todayAtParis()));
+     const occupant=lease && state.locataires.find(t=>t.id===lease.locataireId);
+     node('p',occupant?'Occupation actuelle · '+tenantLabel(occupant):'Aucune location en cours',form);
+    }
+    if(!canWrite())for(const e of form.elements)e.disabled=true;
+    return ()=>({action:'logement',data:{id:u?.id,siteId:s.value,numero:number.value,type:kind.value,etage:floor.value,
+     actif:active.value==='true',disponibilite:available.value,loyerReference:rent.value || null}});
+   },canWrite()?command:null);
+  }
+  function editLease(b,mode='Informations'){
+   const t=b && state.locataires.find(t=>t.id===b.locataireId);
+   editDialog(b?'Location · '+tenantLabel(t):'Ajouter une location',form=>{
+    if(b){
+     form.oninput=()=>{form.dataset.dirty='true';};
+     const navigation=node('nav',null,form,{class:'settings-tabs','aria-label':'Modification de la location'});
+     for(const label of ['Informations','Loyer','Départ']){
+      action(navigation,label,()=>{if(mode===label)return;if(form.dataset.dirty && !window.confirm('Abandonner les modifications de cet onglet ?'))return;form.closest('dialog').close();editLease(b,label);},{'aria-pressed':String(mode===label)});
+     }
+    }
+    if(mode==='Loyer'){
+     for(const l of state.loyers.filter(l=>l.bailId===b.id))node('p',formatMoney(l.montant)+' · '+(l.effet || 'Initial'),form);
+     const price=numeric(form,'montant','Nouveau loyer (DA)');
+     const effect=input(form,'effet','Date d’effet',todayAtParis(),'date');
+     return ()=>({action:'loyer',data:{bailId:b.id,montant:price.value,effet:effect.value}});
+    }
+    if(mode==='Départ'){
+     node('p','Enregistrer le départ clôture la location et conserve son historique.',form);
+     const depart=input(form,'depart','Date de départ',b.depart ?? todayAtParis(),'date');
+     return ()=>({action:'bail',data:{...b,depart:depart.value,statut:'termine',devise:undefined}});
+    }
+    const units=state.logements.filter(u=>b?u.id===b.logementId:u.actif && !['travaux','construction','indisponible'].includes(u.disponibilite) &&
+     state.sites.some(s=>s.id===unitSite(u) && s.actif) && (!site.value || site.value===unitSite(u)));
+    const unit=input(form,'logementId','Bien',b?.logementId ?? '','text',b?units.map(u=>[u.id,unitLabel(u)]):
+     [['','Choisir un bien'],...units.map(u=>[u.id,unitLabel(u)])]);unit.disabled=Boolean(b);
+    const tenant=b?null:input(form,'locataireId','Locataire','new','text',[['new','Nouvelle personne'],...state.locataires.filter(t=>!t.archive).map(t=>[t.id,tenantLabel(t)])]);
+    const surname=input(form,'nom','Nom',t?.nom);
+    const given=input(form,'prenom','Prénom',t?.prenom,'text',null,true);
+    if(tenant)tenant.onchange=()=>{toggle(surname,tenant.value==='new');toggle(given,tenant.value==='new');};
+    const arrival=input(form,'arrivee','Date réelle d’arrivée',b?.arrivee ?? todayAtParis(),'date',null,Boolean(b));
+    const departure=input(form,'depart','Date de départ',b?.depart,'date',null,true);
+    const follow=input(form,'suivi','Début du suivi financier fiable',b?.suiviFinancierDepuis,'date',null,true);
+    const deposit=numeric(form,'caution','Caution contractuelle (DA)',b?.cautionPrevue,true);
+    const rent=b?null:numeric(form,'loyer','Loyer applicable (DA)');
+    return ()=>{
+     const bail={id:b?.id,logementId:unit.value,locataireId:b?.locataireId ?? tenant.value,arrivee:arrival.value || null,depart:departure.value || null,
+      suiviFinancierDepuis:follow.value || null,statut:b?.statut ?? 'actif',cautionPrevue:deposit.value || null,loyer:rent?.value};
+     if(b)return {action:'informationsLocation',data:{locataire:{...t,nom:surname.value,prenom:given.value},bail}};
+     return tenant.value==='new'?{action:'nouvelleLocation',data:{locataire:{nom:surname.value,prenom:given.value},bail}}:{action:'bail',data:bail};
+    };
+   },command,mode==='Départ'?'Confirmer le départ':'Enregistrer');
+  }
+  function detail(b,u,t,leases){
+   editDialog('Location · '+tenantLabel(t),form=>{
+    node('p',unitLabel(u)+' · '+u.type,form);
+    node('p','Arrivée · '+(b.arrivee || 'Inconnue')+' | Départ · '+(b.depart || '—'),form);
+    node('p','Caution contractuelle · '+formatMoney(b.cautionPrevue),form);
+    node('p','Suivi financier fiable depuis · '+(b.suiviFinancierDepuis || 'Non déterminé'),form);
+    table(form,['Date d’effet','Loyer'],leases.map(l=>[l.effet || 'Initial',formatMoney(l.montant)]));
+    run(async()=>{
+     const finance=await api({action:'finance.read',multisite:true});
+     const linked=finance.transactions.filter(tx=>tx.bailId===b.id);
+     node('h4','Opérations associées · TEST REC',form);
+     if(linked.length)table(form,['Date','Sens','Catégorie','Montant'],linked.map(tx=>[
+      tx.operationDate,directions.find(([id])=>id===tx.direction)?.[1],finance.categories.find(c=>c.id===tx.category)?.label ?? tx.category,formatMoney(tx.amount)]));
+     else node('p','Aucune opération reliée à cette location.',form);
+    });
+   });
+  }
+  function refresh(){
+   const at=todayAtParis();
+   const units=state.logements.filter(u=>!site.value || unitSite(u)===site.value);
+   const unitsById=new Map(units.map(u=>[u.id,u]));
+   const tenants=new Map(state.locataires.map(t=>[t.id,t]));
+   const active=b=>currentLease(b,at);
+   const rentals=state.baux.filter(b=>unitsById.has(b.logementId) && (history || active(b)));
+   results.replaceChildren();
+   if(history){
+    setOptions(unitFilter,units.map(u=>[u.id,unitLabel(u)]),{blank:'Tous'});
+    const phase=b=>active(b)?'current':b.arrivee && b.arrivee>at?'future':'ended';
+    const term=query.value.trim().toLocaleLowerCase('fr');
+    const rows=rentals.filter(b=>{
+     const u=unitsById.get(b.logementId), t=tenants.get(b.locataireId);
+     return (!status.value || phase(b)===status.value) && (!type.value || u.type===type.value) &&
+      (!unitFilter.value || u.id===unitFilter.value) &&
+      (!term || [t.nom,t.prenom,tenantLabel(t),[t.nom,t.prenom].filter(Boolean).join(' '),u.numero].some(v=>v?.toLocaleLowerCase('fr').includes(term))) &&
+      (!start.value || !b.depart || b.depart>start.value) && (!end.value || !b.arrivee || b.arrivee<=end.value);
+    }).map(b=>{
+     const u=unitsById.get(b.logementId),t=tenants.get(b.locataireId), rents=state.loyers.filter(l=>l.bailId===b.id)
+      .sort((a,b)=>(b.effet ?? '').localeCompare(a.effet ?? ''));
+     const rent=phase(b)==='current'?rents.find(l=>!l.effet || l.effet<=at):rents[0];
+     return [siteName(state.sites,unitSite(u)),tenantLabel(t),u.numero,u.type,b.arrivee,b.depart,formatMoney(rent?.montant),
+      {current:'En cours',future:'À venir',ended:'Terminée'}[phase(b)],action(null,'Consulter',()=>detail(b,u,t,rents))];
+    });
+    table(results,['Site','Nom et prénom','Bien','Type','Arrivée','Départ','Loyer','Statut','Action'],rows);
+    if(!rows.length)node('p','Aucune location pour ces filtres.',results);
+    return;
+   }
+   const apartments=units.filter(u=>u.actif && u.type!=='Local'), shops=units.filter(u=>u.actif && u.type==='Local');
+   const counts=node('p','',results,{class:'tenant-legend'});
+   for(const [label,count] of [['Locataires',new Set(rentals.map(b=>b.locataireId)).size],['Appartements',apartments.length],['Locaux commerciaux',shops.length]])
+    node('span',label+' · '+count,counts,{class:'tenant-count'});
+   const tenantsPanel=node('article',null,results);
+   node('h3','Locataires',tenantsPanel);
+   if(canWrite())action(tenantsPanel,'Ajouter',()=>editLease(),{'aria-label':'Ajouter une location'});
+   table(tenantsPanel,['Site','Nom','Prénom','Bien','Type','Loyer mensuel actuel','Caution contractuelle','Arrivée','Départ','Action'],rentals.map(b=>{
+    const u=unitsById.get(b.logementId),t=tenants.get(b.locataireId);
+    const rent=state.loyers.filter(l=>l.bailId===b.id && (!l.effet || l.effet<=at)).sort((a,b)=>(b.effet ?? '').localeCompare(a.effet ?? ''))[0];
+    return [siteName(state.sites,unitSite(u)),t.nom,t.prenom,u.numero,u.type,formatMoney(rent?.montant),formatMoney(b.cautionPrevue),b.arrivee,b.depart,
+     canWrite()?action(null,'✎',()=>editLease(b),{'aria-label':'Modifier la location de '+tenantLabel(t)}):null];
+   }));
+   for(const [title,list,commercial] of [['Appartements',apartments,false],['Locaux commerciaux',shops,true]]){
+    const panel=node('article',null,results);
+    node('h3',title,panel);
+    if(canWrite())action(panel,'Ajouter',()=>editUnit(null,commercial),{'aria-label':'Ajouter '+(commercial?'un local commercial':'un appartement')});
+    table(panel,['Site','Bien','Type','Action'],list.map(u=>[siteName(state.sites,unitSite(u)),u.numero,u.type,
+     action(null,canWrite()?'✎':'Consulter',()=>editUnit(u),{'aria-label':(canWrite()?'Modifier ':'Consulter ')+unitLabel(u)})]));
+   }
+  }
+  filters.oninput=refresh;
+  refresh();
+  if(!history && legacy.length){
+   const previous=node('details',null,parent,{class:'housing-current'});
+   node('summary','Fiches Dépôt avant reprise',previous);
+   node('p','Les compteurs couvrent le référentiel V2.',previous);
+   const preview=node('div',null,previous);
+   const renderLegacy=()=>{
+    previous.hidden=Boolean(!legacy.length || (site.value && site.value!=='depot'));
+    preview.replaceChildren();
+    table(preview,['Site','Bien','Type','Locataire','Loyer'],legacy.map(u=>[siteName(state.sites,'depot'),u.num,u.type,u.locataire,formatMoney(u.loyer)]));
+   };
+   site.addEventListener('change',renderLegacy);
+   parent.addEventListener('reference-updated',renderLegacy);
+   renderLegacy();
+  }
+  if(!history && user.role==='admin'){
+   const reprise=node('details',null,parent,{class:'housing-current'});
+   node('summary','Reprise du référentiel existant',reprise);
+   reprise.addEventListener('toggle',()=>{
+    if(!reprise.open || reprise.querySelector('iframe'))return;
+    const frame=node('iframe',null,reprise,{src:'/referentiel/index.html?rec-reprise=1',title:'Reprise du référentiel'});
+    frame.addEventListener('load',()=>{
+     frame.contentWindow.recReferenceRequest=async body=>{
+      const response=await api(body);
+      if(body.action==='v2.import'){ref=await api({action:'v2.read'});state=ref.state;legacy=await legacyRows();refresh();parent.dispatchEvent(new Event('reference-updated'));}
+      return response;
+     };
+     expandReferenceFrame(frame);
+    });
+   });
+  }
+ });
 }
 function account(view){node('h2','Changer mon mot de passe',view);const f=node('form',null,view);field(f,'currentPassword','Mot de passe actuel','password');const p=field(f,'password','Nouveau mot de passe (15 caractères minimum)','password');p.minLength=15;p.autocomplete='new-password';node('button','Changer et fermer les sessions',f,{type:'submit'});formSubmit(f,async()=>{await request('password',Object.fromEntries(new FormData(f)));user=null;f.reset();render();notice('Mot de passe changé. Reconnectez-vous.');});}
-function show(name){disconnectReferenceFrame();view.replaceChildren();if(name==='entry' && user.role==='reader' || name==='settings' && user.role!=='admin')return;({summary,entry,settings,account}[name] || summary)(node('section',null,view));}
+function show(name){disconnectReferenceFrame();view.replaceChildren();if(name==='entry' && user.role==='reader' || name==='settings' && user.role!=='admin')return;for(const b of $('nav').querySelectorAll('[data-view]')){if(b.dataset.view===name)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}({summary,entry,properties,settings,account}[name] || summary)(node('section',null,view));}
 $('nav').addEventListener('click',e=>{if(e.target.dataset.view)show(e.target.dataset.view);});
 formSubmit($('login-form'),async()=>{const data=await request('login',Object.fromEntries(new FormData($('login-form'))));user=data.user;csrf=data.csrf;$('login-form').reset();const s=await request('session');enabled=s.backendEnabled;render();});
 formSubmit($('bootstrap-form'),async()=>{await request('bootstrap',Object.fromEntries(new FormData($('bootstrap-form'))));$('bootstrap-form').reset();$('bootstrap').hidden=true;$('login').hidden=false;notice('Administrateur REC créé. Connectez-vous avec votre identifiant et votre mot de passe.');});

@@ -32,7 +32,7 @@ function _v2Actor_() {
   if(!owner || !actor || actor!==owner)throw new Error('FORBIDDEN');return actor;
 }
 function _v2Read_() {
-  _v2Actor_();const loaded=_v2Load_();return {ok:true,active:_v2Enabled_(),canWrite:_v2Enabled_() && (!_recVerifiedActor_ || _recVerifiedActor_.role==='admin'),revision:loaded.revision,state:loaded.state};
+  _v2Actor_();const loaded=_v2Load_();return {ok:true,active:_v2Enabled_(),canWrite:_v2Enabled_() && (!_recVerifiedActor_ || _recVerifiedActor_.role==='admin'),revision:loaded.revision,references:ReferentielV2.references(loaded.state),state:loaded.state};
 }
 function _v2Preview_(revision, rows) {
   const source=JSON.stringify({revision,source:ReferentielV2.fingerprint(rows)});
@@ -72,7 +72,7 @@ function _v2Write_(body) {
   } finally {lock.releaseLock();}
 }
 function _v2Error_(err) {
-  const allowed=['INVALID_IMPORT','AMBIGUOUS_TENANT','DUPLICATE_TENANT','DUPLICATE_REFERENCE','INACTIVE_OR_UNKNOWN_REFERENCE','REFERENCE_IN_USE','INVALID_REFERENCE','INVALID_LOGEMENT','INVALID_TENANT','INACTIVE_ENTITY','ACTIVE_LEASE_CONFLICT','DUPLICATE_NUMBER','INVALID_TEXT','INVALID_AMOUNT','INVALID_DATE','INVALID_FIELDS','FORBIDDEN','V2_DISABLED','STALE_REVISION','IDEMPOTENCY_CONFLICT','COMMIT_TOO_LARGE','OVERLAPPING_BAILS','INVALID_RENT_EFFECT','IMPORT_CONFLICT','IMPORT_PREVIEW_CHANGED','INVALID_FINANCIAL_START','IMMUTABLE_BAIL_PARTIES','RENT_OUTSIDE_BAIL'];
+  const allowed=['INVALID_IMPORT','AMBIGUOUS_TENANT','DUPLICATE_TENANT','DUPLICATE_REFERENCE','INACTIVE_OR_UNKNOWN_REFERENCE','REFERENCE_IN_USE','INVALID_REFERENCE','INVALID_LOGEMENT','INVALID_TENANT','INACTIVE_ENTITY','ACTIVE_LEASE_CONFLICT','DUPLICATE_NUMBER','INVALID_TEXT','INVALID_AMOUNT','INVALID_DATE','INVALID_FIELDS','FORBIDDEN','V2_DISABLED','STALE_REVISION','IDEMPOTENCY_CONFLICT','COMMIT_TOO_LARGE','OVERLAPPING_BAILS','INVALID_RENT_EFFECT','IMPORT_CONFLICT','IMPORT_PREVIEW_CHANGED','INVALID_FINANCIAL_START','IMMUTABLE_BAIL_PARTIES','RENT_OUTSIDE_BAIL','INVALID_SITE','SITE_IN_USE','NOT_FOUND','INVALID_INTERVAL'];
   return {ok:false,error:allowed.includes(err.message)?err.message:'V2_REQUEST_FAILED'};
 }
 // Journal distinct des transactions opérationnelles, exclusivement fictif en REC.
@@ -188,27 +188,34 @@ function _recFinanceState_(create){
  if(!sheet && create){sheet=book.insertSheet('rec_finance_commits');sheet.appendRow(REC_FINANCE_HEADER);}
  if(sheet && (sheet.getLastColumn()!==4 || JSON.stringify(sheet.getRange(1,1,1,4).getValues()[0])!==JSON.stringify(REC_FINANCE_HEADER)))throw Error('INVALID_FINANCE_SCHEMA');
  const rows=sheet?sheet.getDataRange().getValues().slice(1):[];
- let categories=RecFinance.defaults;const transactions=[];
- rows.forEach(r=>{const event=JSON.parse(r[1]);if(event.kind==='catalog')categories=RecFinance.catalog(event.categories);else if(event.kind==='transaction')transactions.push({...event.transaction,requestId:r[0],createdAt:r[2]});else throw Error('INVALID_FINANCE_SCHEMA');});
- return {sheet,rows,categories,transactions,revision:rows.length};
+ let categories=RecFinance.defaults;const transactions=[], customActivities=[];
+ rows.forEach(r=>{const event=JSON.parse(r[1]);if(event.kind==='catalog')categories=RecFinance.catalog(event.categories,[...RecFinance.activities,...customActivities],false);
+  else if(event.kind==='category'){
+   categories=[...categories.filter(c=>c.id!==event.category.id),event.category];
+  }else if(event.kind==='activity'){
+   const i=customActivities.findIndex(a=>a.id===event.activity.id);
+   if(i<0)customActivities.push(event.activity);else customActivities[i]=event.activity;
+  }else if(event.kind==='transaction')transactions.push({...event.transaction,requestId:r[0],createdAt:r[2],
+   categoryLabel:event.transaction.categoryLabel || categories.find(c=>c.id===event.transaction.category)?.label});else throw Error('INVALID_FINANCE_SCHEMA');});
+ const activityList=[...RecFinance.activities,...customActivities];
+ categories=RecFinance.catalog([...categories,...RecFinance.headmCategories.filter(c=>!categories.some(row=>row.id===c.id))],activityList,false);
+ return {sheet,rows,categories,activityList,transactions,revision:rows.length};
 }
 // Source de migration immuable : jamais la projection V2, même après activation.
 function _recReference_(){return {ok:true,environment:'REC',units:_readLegacyConfigLogements_().map(u=>({num:String(u.num),type:u.type,locataire:u.locataire,loyer:u.loyer}))};}
-function _recFinanceRentals_(){
- const legacy=()=>_recReference_().units.map(u=>({...u,num:String(u.num).padStart(2,'0')}));
- if(!_v2Enabled_())return legacy();
- const {state}=_v2Load_();
- if(!state.logements.length)return legacy();
+function _recFinanceRentals_(state){
+ const legacy=()=>_recReference_().units.map(u=>({...u,num:String(u.num).padStart(2,'0'),siteId:'depot',bienId:'legacy-depot-'+String(u.num).padStart(2,'0')}));
+ if(!state?.logements.length)return legacy();
  const projected=state.baux.flatMap(b=>{
   const l=state.logements.find(l=>l.id===b.logementId);
   const t=state.locataires.find(t=>t.id===b.locataireId);
   if(!l || !t)return [];
-  return [{num:l.numero,type:l.type,etage:l.etage,locataire:[t.prenom,t.nom].filter(Boolean).join(' '),
+  return [{siteId:ReferentielV2.siteOf(l),bienId:l.id,disponibilite:l.disponibilite,suiviFinancierDepuis:b.suiviFinancierDepuis,num:l.numero,type:l.type,etage:l.etage,locataire:[t.prenom,t.nom].filter(Boolean).join(' '),
    bailId:b.id,actif:l.actif,arrivee:b.arrivee,depart:b.depart,caution:b.cautionPrevue,
    loyers:state.loyers.filter(r=>r.bailId===b.id).sort((a,b)=>(b.effet || '').localeCompare(a.effet || ''))}];
  });
- const configured=new Set(state.logements.map(l=>l.numero));
- return [...projected,...legacy().filter(u=>!configured.has(u.num))];
+ const configured=new Set(state.logements.filter(l=>ReferentielV2.siteOf(l)==='depot').map(l=>ReferentielV2.normalizers.numero(l.numero)));
+ return [...projected,...legacy().filter(u=>!configured.has(ReferentielV2.normalizers.numero(u.num)))];
 }
 function _recFinanceInput_(input){
  return JSON.stringify(Object.fromEntries(Object.keys(input).sort().map(key=>[key,input[key]])));
@@ -220,6 +227,46 @@ function _recFinanceChecked_(body){
   return {ok:false,error:codes.includes(e.message)?e.message:'REC_REQUEST_FAILED'};
  }
 }
+function _recV1Transactions_(){
+ const occurrences=new Map();
+ return _getSheet_().getDataRange().getValues().slice(1).flatMap(row=>{
+  if(row.every(value=>value==='' || value===null))return [];
+  const digest=_recHex_(JSON.stringify(row));
+  const occurrence=(occurrences.get(digest) || 0)+1;
+  occurrences.set(digest,occurrence);
+  const [type,date,amount,category,description,unit,tenant,,,,person]=row;
+  const direction=type==='Entrée'?'in':type==='Sortie'?'out':null;
+  const operationDate=date instanceof Date?Utilities.formatDate(date,'Europe/Paris','yyyy-MM-dd'):String(date);
+  const activity=category==='APP'?'depot':category==='Hedam' && /^h[ée]dam(?: |$)/i.test(unit)?'headm':null;
+  const siteId=activity==='depot'?'depot':activity==='headm'?'headm':null;
+  return [{id:'v1:'+digest+':'+occurrence,source:'v1',testOnly:false,siteId,siteStatus:siteId?'known':'unknown',
+   direction,operationDate,amount:amount===''?null:Number(amount),category,activity:activity || 'legacy',unit,tenant,description:description || person}];
+ });
+}
+// Used only for reconciliation fixtures until a separate activation is authorized.
+function _recConsolidateReal_(v1,v2,approvedPairs){
+ const unique=rows=>{
+  const byId=new Map();
+  for(const row of rows){
+   if(typeof row.id!=='string' || byId.has(row.id))throw Error('INVALID_RECONCILIATION');
+   byId.set(row.id,row);
+  }
+  return byId;
+ };
+ const left=unique(v1.filter(t=>t.source==='v1' && t.testOnly===false));
+ const right=unique(v2.filter(t=>t.source==='v2' && t.testOnly===false));
+ const matchedV1=new Set(),matchedV2=new Set();
+ for(const pair of approvedPairs){
+  const first=left.get(pair.v1Id), second=right.get(pair.v2Id);
+  if(!first || !second || matchedV1.has(first.id) || matchedV2.has(second.id) ||
+    !['in','out'].includes(first.direction) || !Number.isFinite(first.amount) ||
+    first.direction!==second.direction || first.amount!==second.amount || first.operationDate!==second.operationDate){
+   throw Error('INVALID_RECONCILIATION');
+  }
+  matchedV1.add(first.id);matchedV2.add(second.id);
+ }
+ return [...left.values(),...[...right.values()].filter(row=>!matchedV2.has(row.id))];
+}
 function _recFinance_(body){
  const write=['finance.write','finance.configure'].includes(body.action);
  if(write && (PropertiesService.getScriptProperties().getProperty('REC_FINANCE_ENABLED')!=='1' || !['admin','manager'].includes(_recVerifiedActor_.role)))throw Error('FORBIDDEN');
@@ -227,10 +274,67 @@ function _recFinance_(body){
  const lock=write?LockService.getScriptLock():null;if(lock)lock.waitLock(10000);
  try{
   const state=_recFinanceState_(false);
-  if(body.action==='finance.read')return {ok:true,environment:'REC',testOnly:true,revision:state.revision,activities:RecFinance.activities,categories:state.categories,defaultCategories:RecFinance.defaults,transactions:state.transactions,rentals:_recFinanceRentals_()};
+  const ref=_v2Enabled_()?_v2Load_():{state:ReferentielV2.empty(),revision:0};
+  const sites=ref.state.sites;
+  if(body.action==='finance.read' && body.source==='v1'){
+   return {ok:true,environment:'REC',source:'v1',sites,activities:[...state.activityList,{id:'legacy',label:'Activité historique non rapprochée'}],transactions:_recV1Transactions_()};
+  }
+  if(body.action==='finance.read'){
+   const modern=body.multisite===true;
+   const activities=modern?state.activityList:state.activityList.filter(a=>['depot','headm','charges','famille'].includes(a.id));
+   const categories=modern?state.categories:state.categories.filter(c=>c.active!==false && activities.some(a=>a.id===c.activity))
+    .map(c=>({...c,subcategories:c.subcategories.filter(s=>typeof s==='string' || s.active).map(s=>s.label ?? s)}));
+   return {ok:true,environment:'REC',testOnly:true,revision:state.revision,activities,sites,categories,defaultCategories:RecFinance.defaults,transactions:state.transactions.map(t=>{
+   const fixedSite=state.activityList.find(a=>a.id===t.activity)?.siteId;
+   return {...t,id:'v2:'+t.requestId,source:'v2',siteId:t.siteId ?? fixedSite ?? null,
+    siteStatus:t.siteId || fixedSite?'known':Object.hasOwn(t,'siteId')?'none':'unknown'};
+  }),rentals:_recFinanceRentals_(ref.state).filter(u=>modern || u.siteId==='depot')};
+  }
   if(body.action==='finance.configure'){
-   const event={kind:'catalog',categories:RecFinance.catalog(body.categories)};
-   return _recFinanceAppend_(body,state,event);
+   const prior=state.rows.find(r=>r[0]===body.requestId);
+   if(prior && (body.category || body.activity)){
+    const event=JSON.parse(prior[1]);
+    if(event.kind!==(body.category?'category':'activity') || event.input!==JSON.stringify(body.category || body.activity))throw Error('IDEMPOTENCY_CONFLICT');
+    return _recFinanceAppend_(body,state,event);
+   }
+   if(body.category && !body.activity && !body.categories){
+    const c=body.category, old=state.categories.find(row=>row.id===c.id);
+    if(old && (old.activity!==c.activity || !Array.isArray(c.subcategories) || old.subcategories.some(s=>
+      typeof s==='string'?!c.subcategories.some(next=>next===s || next.legacyLabel===s || next.label===s):!c.subcategories.some(next=>next.id===s.id))))throw Error('INVALID_CATALOG');
+    const next=RecFinance.catalog([c],state.activityList)[0];
+    const labelKey=value=>value.trim().replace(/ +/g,' ').toLocaleLowerCase('fr');
+    if(state.categories.some(row=>row.id!==c.id && row.activity===c.activity && labelKey(row.label)===labelKey(next.label)))throw Error('INVALID_CATALOG');
+    return _recFinanceAppend_(body,state,{kind:'category',category:next,input:JSON.stringify(c)});
+   }
+   if(body.activity && !body.category && !body.categories){
+    const a=RecFinance.activity(body.activity,sites,state.activityList.find(a=>a.id===body.activity.id));
+    if(state.activityList.some(other=>other.id!==a.id && other.label.toLowerCase()===a.label.toLowerCase()))throw Error('INVALID_CATALOG');
+    return _recFinanceAppend_(body,state,{kind:'activity',activity:a,input:JSON.stringify(body.activity)});
+   }
+   // The legacy editor can still read and retry, but it cannot replace an upgraded catalogue.
+   if(state.rows.some(r=>['category','activity'].includes(JSON.parse(r[1]).kind)) && !prior)throw Error('INVALID_CATALOG');
+   const input=JSON.stringify(RecFinance.catalog(body.categories,state.activityList,false));
+   if(prior){
+    const event=JSON.parse(prior[1]);
+    if(event.kind!=='catalog' || (event.input ?? JSON.stringify(event.categories))!==input)throw Error('IDEMPOTENCY_CONFLICT');
+    return _recFinanceAppend_(body,state,event);
+   }
+   const categories=RecFinance.catalog(body.categories,state.activityList)
+    .map(c=>({...c,subcategories:[...c.subcategories]}));
+   for(const t of state.transactions){
+    const previous=state.categories.find(c=>c.id===t.category);
+    if(!previous)continue;
+    const configured=categories.find(c=>c.id===previous.id);
+    if(!configured){categories.push({...previous,active:false});continue;}
+    if(configured.activity!==previous.activity)throw Error('INVALID_CATALOG');
+    if(t.subcategory && !configured.subcategories.some(s=>(s.label ?? s)===t.subcategory)){
+     configured.subcategories.push({
+      id:'sub-'+_recHex_(JSON.stringify([configured.id,t.subcategory])).slice(0,40),
+      label:t.subcategory,active:false,sense:'both',order:0
+     });
+    }
+   }
+   return _recFinanceAppend_(body,state,{kind:'catalog',categories:RecFinance.catalog(categories,state.activityList),input});
   }
   const writing=body.action==='finance.write';
   const existing=writing && state.rows.find(r=>r[0]===body.requestId);
@@ -247,14 +351,22 @@ function _recFinance_(body){
    const transaction=RecFinance.transaction(body.transaction,state.categories,_recReference_().units);
    return _recFinanceAppend_(body,state,{kind:'transaction',transaction});
   }
-  const units=body.transaction?.activity==='depot' && ['loyer','caution'].includes(body.transaction.category)?_recFinanceRentals_():[];
-  const eligible=units.filter(u=>u.actif!==false || (body.transaction.category==='caution' && body.transaction.direction==='out'));
-  const transaction=RecFinance.transaction(body.transaction,state.categories,eligible);
-  if(transaction.category==='loyer' && state.transactions.some(t=>t.category==='loyer' &&
-   t.unit===transaction.unit && t.period===transaction.period && t.operationDate===transaction.operationDate &&
+  const draft=body.transaction;
+  const category=state.categories.find(c=>c.id===draft?.category);
+  const activity=state.activityList.find(a=>a.id===draft?.activity);
+  const behavior=category && RecFinance.behavior(category);
+  const units=activity?.rental && behavior?_recFinanceRentals_(ref.state):[];
+  const refund=behavior==='deposit' && draft.direction==='out';
+  const eligible=units.filter(u=>!ReferentielV2.unavailable({...u,actif:u.actif!==false}) || refund);
+  const transaction=RecFinance.transaction(draft,state.categories,eligible,state.activityList,sites);
+  const siteOf=t=>t.siteId ?? state.activityList.find(a=>a.id===t.activity)?.siteId;
+  const stableBienId=id=>id && !id.startsWith('legacy-depot-');
+  if(behavior==='rent' && state.transactions.some(t=>t.period &&
+   siteOf(t)===siteOf(transaction) && (stableBienId(t.bienId) && stableBienId(transaction.bienId)?t.bienId===transaction.bienId:t.unit===transaction.unit) &&
+   t.period===transaction.period && t.operationDate===transaction.operationDate &&
    t.amount===transaction.amount && t.payment===transaction.payment && t.description===transaction.description && t.subcategory===transaction.subcategory &&
    (t.bailId && transaction.bailId?t.bailId===transaction.bailId:t.tenant===transaction.tenant)))throw Error('DUPLICATE_RENT');
-  const previewHash=_recHex_(JSON.stringify({revision:state.revision,transaction}));
+  const previewHash=_recHex_(JSON.stringify({revision:state.revision,referenceRevision:ref.revision,transaction}));
   if(body.action==='finance.preview')return {ok:true,environment:'REC',testOnly:true,revision:state.revision,transaction,previewHash};
   if(!writing)throw Error('FORBIDDEN');
   if(body.expectedRevision!==state.revision)throw Error('STALE_REVISION');
