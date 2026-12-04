@@ -45,7 +45,7 @@ const financeMessages={
 };
 Object.assign(messages,financeMessages,{
  INVALID_SITE:'Choisissez un site actif et vérifiez que son nom est unique.',
- SITE_IN_USE:'Ce bien possède déjà un historique locatif. Son site est verrouillé.',
+ SITE_IN_USE:'Ce bien possède une référence locative ou financière. Son site est verrouillé.',
  INVALID_LOGEMENT:'Vérifiez le numéro du bien et son unicité sur ce site.',
  INACTIVE_ENTITY:'Ce bien ou cette personne ne permet pas une nouvelle location.',
  ACTIVE_LEASE_CONFLICT:'La disponibilité est incompatible avec une location existante.',
@@ -192,9 +192,9 @@ function entry(parent){
     transaction.subcategoryId=transaction.subcategory;delete transaction.subcategory;
    }
    if(transaction.bailId==='legacy')delete transaction.bailId;
-   const result=await api({action:'finance.preview',transaction});
+   const result=await api({action:'finance.preview',multisite:true,transaction});
    if(current!==version || !parent.isConnected)return;
-   pending={action:'finance.write',transaction,expectedRevision:result.revision,previewHash:result.previewHash,requestId:crypto.randomUUID()};
+   pending={action:'finance.write',multisite:true,transaction,expectedRevision:result.revision,previewHash:result.previewHash,requestId:crypto.randomUUID()};
    preview.replaceChildren();preview.hidden=false;
    node('h3','Prévisualisation — TEST REC',preview);
    const t=result.transaction;
@@ -227,7 +227,7 @@ function entry(parent){
 function action(parent,label,fn,attrs={}){
  const b=node('button',label,parent,{type:'button',...attrs});b.onclick=fn;return b;
 }
-const siteName=(sites,id)=>(sites ?? []).find(s=>s.id===id)?.nom ?? id;
+const siteName=(sites,id)=>(sites ?? []).find(s=>s.id===id)?.nom ?? id ?? 'Site non déterminé';
 const siteOptions=(sites,financial=false)=>[['','Tous'],...(sites ?? []).map(s=>[s.id,s.nom]),
  ...(financial?[['none','Sans site'],['unknown','Site non déterminé']]:[])];
 function editDialog(title,build,save,confirmLabel='Enregistrer'){
@@ -397,7 +397,7 @@ function rentalView(parent,history){
   const legacyRows=async()=>{
    if(history)return [];
    const {units}=await api({action:'rec.reference'});
-   const covered=new Set(state.logements.filter(u=>(u.siteId || 'depot')==='depot').map(u=>u.numero));
+   const covered=new Set(state.logements.filter(u=>u.siteId==='depot').map(u=>u.numero));
    return units.filter(u=>!covered.has(String(u.num).padStart(2,'0')));
   };
   let legacy=await legacyRows();
@@ -410,7 +410,7 @@ function rentalView(parent,history){
   const end=history?field(filters,'to','Période au','date'):null;
   filters.onsubmit=e=>e.preventDefault();
   const canWrite=()=>user.role==='admin' && ref.canWrite;
-  const unitSite=u=>u.siteId || 'depot';
+  const unitSite=u=>u.siteId ?? null;
   const unitLabel=u=>siteName(state.sites,unitSite(u))+' / '+u.numero;
   const tenantLabel=t=>[t.prenom,t.nom].filter(Boolean).join(' ');
   const command=async (command,requestId)=>{
@@ -420,7 +420,7 @@ function rentalView(parent,history){
   function editUnit(u,commercial=false){
    editDialog(u?'Détail du bien':commercial?'Ajouter un local commercial':'Ajouter un appartement',form=>{
     const sites=state.sites.filter(s=>s.actif || u && s.id===unitSite(u));
-    const s=input(form,'siteId','Site',u?unitSite(u):site.value || sites[0]?.id,'text',sites.map(s=>[s.id,s.nom]));
+    const s=input(form,'siteId','Site',u?unitSite(u):site.value || sites[0]?.id,'text',[['','Choisir un site'],...sites.map(s=>[s.id,s.nom])]);
     s.disabled=Boolean(u && state.baux.some(b=>b.logementId===u.id));
     const number=input(form,'numero','Numéro du bien',u?.numero);
     const configured=(ref.references?.types.filter(t=>t.actif).map(t=>t.label) ?? ['F1','F2','F3','F4','Local',...state.logements.map(l=>l.type)]);
@@ -443,7 +443,7 @@ function rentalView(parent,history){
      node('p',occupant?'Occupation actuelle · '+tenantLabel(occupant):'Aucune location en cours',form);
     }
     if(!canWrite())for(const e of form.elements)e.disabled=true;
-    return ()=>({action:'logement',data:{id:u?.id,siteId:s.value,numero:number.value,type:kind.value,etage:floor.value,
+    return ()=>({action:'logement',data:{id:u?.id,siteId:s.value || undefined,numero:number.value,type:kind.value,etage:floor.value,
      actif:active.value==='true',disponibilite:available.value,loyerReference:rent.value || null}});
    },canWrite()?command:null);
   }

@@ -15,13 +15,38 @@ function _v2Load_() {
   if(!sh)return {state:ReferentielV2.empty(),revision:0,requests:[],sheet:null};
   const rows=sh.getDataRange().getValues();
   if(sh.getLastColumn()!==4 || JSON.stringify(rows.shift())!==JSON.stringify(V2_HEADER))throw new Error('INVALID_V2_SCHEMA');
-  let state=ReferentielV2.empty(), revision=0;const requests=[];
+  let state=ReferentielV2.empty(), revision=0;const requests=[], confirmedDepot=new Set();
+  let reference;
+  const comparable=u=>{
+    try{return JSON.stringify([ReferentielV2.normalizers.numero(u.num),ReferentielV2.normalizers.type(u.type),
+      ReferentielV2.normalizers.nom(u.locataire),Number(u.loyer)]);}
+    catch{return null;}
+  };
   for(const row of rows) {
     if(row[0]!==revision+1 || typeof row[1]!=='string' || requests.some(r=>r.id===row[1]))throw new Error('INVALID_V2_JOURNAL');
-    state=ReferentielV2.replay(state,JSON.parse(row[3]));revision++;
+    const patch=JSON.parse(row[3]), request=JSON.parse(row[2]);
+    // A generic historical import is not proof of site. Match its original rows
+    // and newly created entities against the immutable legacy Dépôt reference.
+    if(request.action==='v2.import' && patch.logements.some(u=>!u.siteId)){
+      reference=reference ?? _readLegacyConfigLogements_().filter(u=>u.num && u.type && u.locataire);
+      for(const unit of patch.logements.filter(u=>!u.siteId && !state.logements.some(previous=>previous.id===u.id))){
+        const bail=patch.baux.find(b=>b.logementId===unit.id);
+        const tenant=bail && (patch.locataires.find(t=>t.id===bail.locataireId) || state.locataires.find(t=>t.id===bail.locataireId));
+        const rent=bail && patch.loyers.find(l=>l.bailId===bail.id && !l.effet);
+        const source=request.rows.find(r=>ReferentielV2.normalizers.numero(r.num)===unit.numero);
+        if(!tenant || !rent || !source)continue;
+        const identity=comparable({num:unit.numero,type:unit.type,locataire:tenant.nom,loyer:rent.montant});
+        const candidates=reference.filter(r=>{const key=comparable(r);return key && JSON.parse(key)[0]===unit.numero;});
+        if(identity && candidates.length===1 && comparable(candidates[0])===identity && comparable(source)===identity)confirmedDepot.add(unit.id);
+      }
+    }
+    state=ReferentielV2.replay(state,patch);revision++;
     requests.push({id:row[1],request:row[2],revision});
   }
-  return {state,revision,requests,sheet:sh};
+  const projected=state.logements.map(u=>!u.siteId && confirmedDepot.has(u.id) &&
+    !state.logements.some(other=>other.id!==u.id && other.siteId==='depot' &&
+      ReferentielV2.normalizers.numero(other.numero)===ReferentielV2.normalizers.numero(u.numero))?{...u,siteId:'depot'}:u);
+  return {state:ReferentielV2.validate({...state,logements:projected}),revision,requests,sheet:sh};
 }
 var _recVerifiedActor_=null;
 function _v2Actor_() {
@@ -52,7 +77,7 @@ function _v2Write_(body) {
     const l=_v2Load_(), serialized=JSON.stringify(body), prior=l.requests.find(r=>r.id===body.requestId);
     if(prior){if(prior.request!==serialized)throw new Error('IDEMPOTENCY_CONFLICT');return {ok:true,revision:prior.revision,replayed:true};}
     if(l.revision!==body.expectedRevision)throw new Error('STALE_REVISION');
-    const ctx={actor,now:new Date().toISOString(),today:_v2Today_(),id:()=>Utilities.getUuid()};
+    const ctx={actor,now:new Date().toISOString(),today:_v2Today_(),requireSite:!!_recVerifiedActor_,id:()=>Utilities.getUuid()};
     let next;
     if(body.action==='v2.import') {
       if(body.command!==undefined)throw new Error('INVALID_REQUEST');
@@ -60,6 +85,11 @@ function _v2Write_(body) {
       next=ReferentielV2.importRows(l.state,body.rows,ctx);
     } else if(body.action==='v2.write') {
       if(body.rows!==undefined || body.preview!==undefined)throw new Error('INVALID_REQUEST');
+      const edit=body.command?.action==='logement' && body.command.data;
+      if(edit?.id && edit.siteId!==undefined){
+        const before=l.state.logements.find(u=>u.id===edit.id);
+        if(before && before.siteId!==edit.siteId && _recSiteChangeBlocked_(l.state,before))throw Error('SITE_IN_USE');
+      }
       next=ReferentielV2.apply(l.state,body.command,ctx);
     } else throw new Error('INVALID_ACTION');
     const patch=JSON.stringify(ReferentielV2.delta(l.state,next));
@@ -182,6 +212,9 @@ function _recGateway_(body) {
 
 // Journal distinct, additif, exclusivement REC ; aucune réutilisation des transactions historiques.
 const REC_FINANCE_HEADER=['request_id','payload_json','created_at','actor'];
+function _recCompleteCatalog_(categories,activities,strict,maxCategories){
+ return RecFinance.catalog([...categories,...RecFinance.headmCategories.filter(c=>!categories.some(row=>row.id===c.id))],activities,strict,maxCategories);
+}
 function _recFinanceState_(create){
  if(!_recVerifiedActor_)throw Error('FORBIDDEN');
  const book=_v2Book_();let sheet=book.getSheetByName('rec_finance_commits');
@@ -198,7 +231,7 @@ function _recFinanceState_(create){
   }else if(event.kind==='transaction')transactions.push({...event.transaction,requestId:r[0],createdAt:r[2],
    categoryLabel:event.transaction.categoryLabel || categories.find(c=>c.id===event.transaction.category)?.label});else throw Error('INVALID_FINANCE_SCHEMA');});
  const activityList=[...RecFinance.activities,...customActivities];
- categories=RecFinance.catalog([...categories,...RecFinance.headmCategories.filter(c=>!categories.some(row=>row.id===c.id))],activityList,false);
+ categories=_recCompleteCatalog_(categories,activityList,false,Infinity);
  return {sheet,rows,categories,activityList,transactions,revision:rows.length};
 }
 // Source de migration immuable : jamais la projection V2, même après activation.
@@ -229,6 +262,7 @@ function _recFinanceChecked_(body){
 }
 function _recV1Transactions_(){
  const occurrences=new Map();
+ const localCodes=_readConfigLocaux_().map(row=>row.code.toUpperCase()).filter(Boolean);
  return _getSheet_().getDataRange().getValues().slice(1).flatMap(row=>{
   if(row.every(value=>value==='' || value===null))return [];
   const digest=_recHex_(JSON.stringify(row));
@@ -237,11 +271,41 @@ function _recV1Transactions_(){
   const [type,date,amount,category,description,unit,tenant,,,,person]=row;
   const direction=type==='Entrée'?'in':type==='Sortie'?'out':null;
   const operationDate=date instanceof Date?Utilities.formatDate(date,'Europe/Paris','yyyy-MM-dd'):String(date);
-  const activity=category==='APP'?'depot':category==='Hedam' && /^h[ée]dam(?: |$)/i.test(unit)?'headm':null;
-  const siteId=activity==='depot'?'depot':activity==='headm'?'headm':null;
+  const label=String(unit).trim().replace(/ +/g,' ').toUpperCase();
+  const marker=String(person).trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase();
+  let siteId=null, activity=null, unitKey=null;
+  const apartment=label.match(/^APP (\d+)(?: |$)/);
+  if(direction==='in' && category==='APP' && apartment && (!marker || marker==='DEPOT' || marker==='APPARTEMENT')){
+   siteId='depot';activity='depot';unitKey=ReferentielV2.normalizers.numero(apartment[1]);
+  }else if(direction==='out' && category==='Hedam' && /^H[ÉE]DAM(?: |$)/.test(label)){
+   siteId='headm';activity='headm';
+  }else if(direction==='in' && category==='Locaux'){
+   const codes=localCodes.filter(code=>label===code || label==='LOC '+code || label.startsWith('LOC '+code+' '));
+   if(codes.length===1){
+    unitKey=codes[0];
+    if(marker==='DEPOT'){siteId='depot';activity='depot';}
+    if(['HEADM','HEDAM'].includes(marker)){siteId='headm';activity='headm-locatif';}
+   }
+  }
   return [{id:'v1:'+digest+':'+occurrence,source:'v1',testOnly:false,siteId,siteStatus:siteId?'known':'unknown',
-   direction,operationDate,amount:amount===''?null:Number(amount),category,activity:activity || 'legacy',unit,tenant,description:description || person}];
+   direction,operationDate,amount:amount===''?null:Number(amount),category,activity:activity || 'legacy',unit,unitKey,tenant,description:description || person}];
  });
+}
+function _recSiteChangeBlocked_(state,unit){
+ const history=state.historique.filter(event=>event.entity==='logements' && event.entityId===unit.id)
+  .flatMap(event=>[event.avant,event.apres]).filter(Boolean);
+ const identities=[unit,...history].map(row=>({
+  key:ReferentielV2.normalizers.numero(row.numero),siteId:ReferentielV2.siteOf(row)
+ }));
+ const matches=(key,siteId)=>identities.some(i=>i.key===key && (!i.siteId || !siteId || i.siteId===siteId));
+ const finance=_recFinanceState_(false);
+ const historicalRef=finance.transactions.some(t=>{
+  if(t.bienId===unit.id)return true;
+  const site=t.siteId ?? finance.activityList.find(a=>a.id===t.activity)?.siteId;
+  if(t.bienId?.startsWith('legacy-depot-'))return matches(t.bienId.slice('legacy-depot-'.length),'depot');
+  return t.unit && !t.bienId && matches(ReferentielV2.normalizers.numero(t.unit),site);
+ });
+ return historicalRef || _recV1Transactions_().some(t=>t.unitKey && matches(t.unitKey,t.siteId));
 }
 // Used only for reconciliation fixtures until a separate activation is authorized.
 function _recConsolidateReal_(v1,v2,approvedPairs){
@@ -304,11 +368,13 @@ function _recFinance_(body){
     const next=RecFinance.catalog([c],state.activityList)[0];
     const labelKey=value=>value.trim().replace(/ +/g,' ').toLocaleLowerCase('fr');
     if(state.categories.some(row=>row.id!==c.id && row.activity===c.activity && labelKey(row.label)===labelKey(next.label)))throw Error('INVALID_CATALOG');
+    _recCompleteCatalog_([...state.categories.filter(row=>row.id!==c.id),next],state.activityList,true);
     return _recFinanceAppend_(body,state,{kind:'category',category:next,input:JSON.stringify(c)});
    }
    if(body.activity && !body.category && !body.categories){
     const a=RecFinance.activity(body.activity,sites,state.activityList.find(a=>a.id===body.activity.id));
     if(state.activityList.some(other=>other.id!==a.id && other.label.toLowerCase()===a.label.toLowerCase()))throw Error('INVALID_CATALOG');
+    _recCompleteCatalog_(state.categories,[...state.activityList.filter(other=>other.id!==a.id),a],true);
     return _recFinanceAppend_(body,state,{kind:'activity',activity:a,input:JSON.stringify(body.activity)});
    }
    // The legacy editor can still read and retry, but it cannot replace an upgraded catalogue.
@@ -334,7 +400,7 @@ function _recFinance_(body){
      });
     }
    }
-   return _recFinanceAppend_(body,state,{kind:'catalog',categories:RecFinance.catalog(categories,state.activityList),input});
+   return _recFinanceAppend_(body,state,{kind:'catalog',categories:_recCompleteCatalog_(categories,state.activityList,true),input});
   }
   const writing=body.action==='finance.write';
   const existing=writing && state.rows.find(r=>r[0]===body.requestId);
@@ -348,7 +414,7 @@ function _recFinance_(body){
    }
    if(prior.kind!=='transaction')throw Error('IDEMPOTENCY_CONFLICT');
    // Compatibilité avec les écritures antérieures à la projection V2 des baux.
-   const transaction=RecFinance.transaction(body.transaction,state.categories,_recReference_().units);
+   const transaction=RecFinance.transaction(body.transaction,state.categories,_recReference_().units.map(u=>({...u,siteId:'depot'})),state.activityList,sites,true);
    return _recFinanceAppend_(body,state,{kind:'transaction',transaction});
   }
   const draft=body.transaction;
@@ -358,7 +424,9 @@ function _recFinance_(body){
   const units=activity?.rental && behavior?_recFinanceRentals_(ref.state):[];
   const refund=behavior==='deposit' && draft.direction==='out';
   const eligible=units.filter(u=>!ReferentielV2.unavailable({...u,actif:u.actif!==false}) || refund);
-  const transaction=RecFinance.transaction(draft,state.categories,eligible,state.activityList,sites);
+  const allowLegacySiteless=body.multisite===undefined &&
+    PropertiesService.getScriptProperties().getProperty('REC_LEGACY_SITELESS_CHARGES')==='1';
+  const transaction=RecFinance.transaction(draft,state.categories,eligible,state.activityList,sites,allowLegacySiteless);
   const siteOf=t=>t.siteId ?? state.activityList.find(a=>a.id===t.activity)?.siteId;
   const stableBienId=id=>id && !id.startsWith('legacy-depot-');
   if(behavior==='rent' && state.transactions.some(t=>t.period &&

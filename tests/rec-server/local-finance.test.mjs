@@ -32,7 +32,7 @@ test('catalogue administrateur, catégories spécifiques, révisions et aperçu 
 test('garde-fous local non activé, ancien OAuth, rôle falsifié, cible étrangère et nonce rejoué',()=>{for(const properties of [{REC_LOCAL_AUTH_ENABLED:'0'},{REC_AUTH_MODE:'oauth'},{APP_ENV:'PROD'},{SPREADSHEET_ID:'PROD_FICTIF'}]){const r=setup(properties),before=JSON.stringify(r.tables);assert.equal(signed(r,{action:'finance.write',transaction:tx}).ok,false);assert.equal(JSON.stringify(r.tables),before);}const r=setup();for(const change of [{version:1,actor:{email:'fictif@example.invalid',sub:'fictif'}},{actor:{id,role:'superadmin',authVersion:1}},{timestamp:1},{actor:{id,role:'admin',authVersion:0}}])assert.equal(signed(r,{action:'rec.reference'},'admin',change).ok,false);const fixed={nonce:'a'.repeat(43)};assert.equal(signed(r,{action:'rec.reference'},'reader',fixed).ok,true);assert.equal(signed(r,{action:'rec.reference'},'reader',fixed).ok,false);});
 test('écritures financières désactivées : aucune création de journal ni mutation historique',()=>{const r=setup({REC_FINANCE_ENABLED:'0'}),before=JSON.stringify(r.tables);const p=signed(r,{action:'finance.preview',transaction:tx},'manager');assert.equal(p.ok,true);assert.equal(signed(r,{action:'finance.write',transaction:tx,expectedRevision:0,previewHash:p.previewHash,requestId:'blocked-fictif'},'manager').ok,false);assert.equal(JSON.stringify(r.tables),before);assert.deepEqual(r.writes,[]);});
 test('formulaire unique : caution dans les deux sens et dépenses HEADM, charges, famille',()=>{
- const r=setup(),history=JSON.stringify(r.tables.transactions);
+ const r=setup({REC_LEGACY_SITELESS_CHARGES:'1'}),history=JSON.stringify(r.tables.transactions);
  const {unit,period,...generic}=tx;
  const cases=[
   {...generic,category:'caution',unit:'05'},
@@ -56,7 +56,7 @@ test('formulaire unique : caution dans les deux sens et dépenses HEADM, charges
  assert.equal(signed(r,{action:'finance.preview',transaction:{...cases[1],unit:'50'}},'manager').error,'INVALID_REFERENCE');
 });
 test('la référence V2 fournit nom, prénom et bail ; une caution peut être restituée après le départ',()=>{
- const r=setup({REFERENTIEL_V2:'1'}),logement={numero:'05',type:'F3',etage:'RDC',actif:true};
+ const r=setup({REFERENTIEL_V2:'1'}),logement={siteId:'depot',numero:'05',type:'F3',etage:'RDC',actif:true};
  function command(action,data){
   const expectedRevision=signed(r,{action:'v2.read'}).revision;
   const result=signed(r,{action:'v2.write',expectedRevision,requestId:'commande-'+expectedRevision,command:{action,data}});
@@ -184,9 +184,9 @@ test('rejeu ancien sans sites, fermeture et restitution après départ sur un lo
  const r=setup({REFERENTIEL_V2:'1'});
  const read=()=>signed(r,{action:'v2.read'});
  const write=(action,data)=>signed(r,{action:'v2.write',expectedRevision:read().revision,requestId:randomUUID(),command:{action,data}});
- assert.equal(write('logement',{numero:'01',type:'F2',actif:true}).ok,true);
+ assert.equal(write('logement',{numero:'01',siteId:'depot',type:'F2',actif:true}).ok,true);
  const old=r.tables.v2_referentiel_commits[1];
- const previousDelta=JSON.parse(old[3]);delete previousDelta.sites;old[3]=JSON.stringify(previousDelta);
+ const previousDelta=JSON.parse(old[3]);delete previousDelta.sites;delete previousDelta.logements[0].siteId;old[3]=JSON.stringify(previousDelta);
  assert.equal(read().state.logements[0].numero,'01');
  assert.equal(write('logement',{siteId:'headm',numero:'L01',type:'Local',actif:true}).ok,true);
  const logementId=read().state.logements[1].id;
@@ -223,4 +223,101 @@ test('charges avec exactement un site et Famille sans site explicite',()=>{
  assert.equal(p.ok,true);
  assert.equal(signed(r,{action:'finance.write',transaction,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()},'manager').ok,true);
  assert.equal(signed(r,{action:'finance.read',multisite:true}).transactions[0].siteStatus,'none');
+});
+
+test('AN01 : seul un ancien import corroboré reçoit Dépôt, sans écriture au rejeu',()=>{
+ const r=setup({REFERENTIEL_V2:'1'});
+ const read=()=>signed(r,{action:'v2.read'});
+ const write=(action,data)=>signed(r,{action:'v2.write',expectedRevision:read().revision,requestId:randomUUID(),command:{action,data}});
+ const rows=[{num:'01',type:'F3',etage:'RDC',locataire:'LOCATAIRE FICTIF 1',loyer:18000},
+  {num:'02',type:'F2',etage:'RDC',locataire:'Origine inconnue',loyer:18000}];
+ const simulated=signed(r,{action:'v2.simulate',rows});
+ assert.equal(signed(r,{action:'v2.import',rows,expectedRevision:0,preview:simulated.preview,requestId:randomUUID()}).ok,true);
+ const previous=r.tables.v2_referentiel_commits[1], delta=JSON.parse(previous[3]);delete delta.sites;
+ for(const u of delta.logements)delete u.siteId;
+ previous[3]=JSON.stringify(delta);
+ assert.equal(write('logement',{numero:'03',type:'F3',actif:true}).error,'INVALID_SITE');
+ assert.equal(write('logement',{numero:'03',type:'F3',siteId:'depot',actif:true}).ok,true);
+ const manual=r.tables.v2_referentiel_commits[2], manualDelta=JSON.parse(manual[3]);
+ delete manualDelta.logements[0].siteId;manual[3]=JSON.stringify(manualDelta);
+ const before=JSON.stringify(r.tables);
+ const units=read().state.logements;
+ assert.equal(units.find(u=>u.numero==='01').siteId,'depot');
+ assert.equal(units.find(u=>u.numero==='02').siteId,undefined);
+ assert.equal(units.find(u=>u.numero==='03').siteId,undefined);
+ const finance=signed(r,{action:'finance.read',multisite:true});
+ assert.equal(finance.rentals.find(u=>u.num==='02' && u.bailId).siteId,null);
+ assert.equal(signed(r,{action:'v2.simulate',rows:[rows[1]]}).report.conflits,1);
+ assert.equal(JSON.stringify(r.tables),before);
+});
+
+test('AN02 : capacité du catalogue avant append, défauts HEADM inclus et lecture des anciens catalogues',()=>{
+ const r=setup();
+ const read=()=>signed(r,{action:'finance.read',multisite:true});
+ const legacy=Array.from({length:98},(_,i)=>({id:'cat-'+i,activity:'famille',label:'Catégorie '+i,subcategories:[]}));
+ const config=(change)=>signed(r,{action:'finance.configure',expectedRevision:read().revision,requestId:randomUUID(),...change});
+ assert.equal(config({categories:legacy}).ok,true);
+ const before=JSON.stringify(r.tables.rec_finance_commits);
+ assert.equal(config({category:{id:'too-many',activity:'famille',label:'En trop',subcategories:[]}}).error,'INVALID_CATALOG');
+ assert.equal(config({categories:[...legacy,{id:'too-many',activity:'famille',label:'En trop',subcategories:[]}]}).error,'INVALID_CATALOG');
+ assert.equal(read().categories.length,100);
+ assert.equal(read().categories.filter(c=>c.activity==='headm-locatif').length,2);
+ assert.equal(JSON.stringify(r.tables.rec_finance_commits),before);
+ assert.equal(config({category:{...legacy[0],label:'Modifiée'}}).ok,true);
+ const old=setup();
+ old.tables.rec_finance_commits=[['request_id','payload_json','created_at','actor'],
+  ['old-catalog',JSON.stringify({kind:'catalog',categories:[...legacy,{id:'extra-1',activity:'famille',label:'Extra 1',subcategories:[]},{id:'extra-2',activity:'famille',label:'Extra 2',subcategories:[]}]}),'','']];
+ assert.equal(signed(old,{action:'finance.read',multisite:true}).categories.length,102);
+});
+
+test('AN03 : la fenêtre temporaire accepte seulement le format ancien, puis la fermeture interdit un nouvel append',()=>{
+ const r=setup();
+ const transaction={direction:'out',activity:'charges',category:'entretien',operationDate:'2026-11-20',amount:500,payment:'cash'};
+ const preview=change=>signed(r,{action:'finance.preview',transaction,...change},'manager');
+ assert.equal(preview().error,'INVALID_REFERENCE');
+ r.props.REC_LEGACY_SITELESS_CHARGES='1';
+ assert.equal(preview({multisite:true}).error,'INVALID_REFERENCE');
+ assert.equal(preview({transaction:{...transaction,siteId:''}}).error,'INVALID_REFERENCE');
+ const p=preview();
+ assert.equal(p.ok,true);
+ r.props.REC_LEGACY_SITELESS_CHARGES='0';
+ const write={action:'finance.write',transaction,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()};
+ assert.equal(signed(r,write,'manager').error,'INVALID_REFERENCE');
+ assert.deepEqual(r.writes,[]);
+ r.props.REC_LEGACY_SITELESS_CHARGES='1';
+ assert.equal(signed(r,write,'manager').ok,true);
+ r.props.REC_LEGACY_SITELESS_CHARGES='0';
+ assert.equal(signed(r,write,'manager').replayed,true);
+});
+
+test('AN04 : transfert refusé pour finance V1 ou V2 seule et autorisé sans référence',()=>{
+ const r=setup({REFERENTIEL_V2:'1'});
+ const read=()=>signed(r,{action:'v2.read'});
+ const write=data=>signed(r,{action:'v2.write',expectedRevision:read().revision,requestId:randomUUID(),command:{action:'logement',data}});
+ // A movement using only the number predates creation of a V2 property or lease.
+ const p=signed(r,{action:'finance.preview',transaction:tx},'manager');
+ assert.equal(p.ok,true);
+ assert.equal(signed(r,{action:'finance.write',transaction:tx,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()},'manager').ok,true);
+ r.tables.transactions.push(['Entrée','2026-11-20',1000,'APP','','APP 02 F2','','','','','']);
+ for(const numero of ['01','02','03'])assert.equal(write({numero,siteId:'depot',type:'F2',actif:true}).ok,true);
+ const by=(n)=>read().state.logements.find(u=>u.numero===n);
+ for(const n of ['01','02'])assert.equal(write({...by(n),siteId:'headm'}).error,'SITE_IN_USE');
+ assert.equal(write({...by('01'),numero:'04'}).ok,true);
+ assert.equal(write({...by('04'),siteId:'headm'}).error,'SITE_IN_USE');
+ assert.equal(write({...by('03'),siteId:'headm'}).ok,true);
+ assert.equal(signed(r,{action:'finance.read',multisite:true}).transactions[0].siteId,'depot');
+});
+
+test('AN05 : code local unique et marqueur explicite, cas ambigus inchangés',()=>{
+ const r=setup();
+ r.tables.config_locaux.push(['L01','Commerce fictif','',0]);
+ const row=(local,person)=>['Entrée','2026-11-20',1000,'Locaux','',local,'','','','',person];
+ r.tables.transactions.splice(1,Infinity,row('LOC L01 Commerce fictif','Dépôt'),row('L01','HEADM'),
+  row('LOC L01 Commerce fictif',''),row('LOC L99 Commerce fictif','Dépôt'),row('L01','Cité Peret'));
+ const before=JSON.stringify(r.tables);
+ const records=signed(r,{action:'finance.read',source:'v1',multisite:true}).transactions;
+ assert.deepEqual(records.map(t=>t.siteId),['depot','headm',null,null,null]);
+ assert.deepEqual(records.map(t=>t.siteStatus),['known','known','unknown','unknown','unknown']);
+ assert.equal(JSON.stringify(r.tables),before);
+ assert.deepEqual(r.writes,[]);
 });

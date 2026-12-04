@@ -94,7 +94,7 @@ test('append réussi mais réponse perdue : nouvelle tentative sans doublon',()=
  assert.equal(r.post(request).replayed,true);assert.equal(r.tables.v2_referentiel_commits.length,2);
 });
 test('taille de commit excessive refusée sans création de journal',()=>{
- const r=runtime();const large=Array.from({length:20},(_,i)=>({num:'REC-LARGE-'+i,type:'F2',etage:'',locataire:'Fictif '+('x'.repeat(1500))+i,loyer:1}));
+ const r=runtime();const large=Array.from({length:20},(_,i)=>({num:String(50+i),type:'F2',etage:'',locataire:'Fictif '+('x'.repeat(1500))+i,loyer:1}));
  const preview=r.get({action:'v2.simulate',rows:JSON.stringify(large)}).preview;
  assert.equal(r.post({...request,rows:large,preview}).error,'COMMIT_TOO_LARGE');assert.equal(r.writes.length,0);
 });
