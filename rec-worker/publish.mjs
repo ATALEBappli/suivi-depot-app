@@ -71,13 +71,38 @@ export function checkLogSettings(settings){
  }
 }
 const releaseVars=()=>({APP_ENV:'REC',REC_SERVER_URL:target.origin,REC_BACKEND_ENABLED:'true',REC_USER_ALLOWLIST:'[]',REC_AUTH_MODE:'local'});
-export async function verifyPublic(directory,{fetcher=fetch,oauthConfigured=false}={}){
- const receipt=verifyRelease(directory),get=path=>fetcher(target.origin+path,{redirect:'error',signal:AbortSignal.timeout(20000)});
- const root=await get('/'),index=receipt.files.find(f=>f.path==='public/local/index.html');
- requireThat(root.ok && hex(new Uint8Array(await root.arrayBuffer()))===index?.sha256 && root.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"),'PUBLIC_ASSET_MISMATCH');
- for(const f of receipt.files.filter(f=>f.path.startsWith('public/') && f.path!=='public/manifest.json')){
-  const path='/'+f.path.slice(7),r=await get(path);requireThat(r.ok && hex(new Uint8Array(await r.arrayBuffer()))===f.sha256,'PUBLIC_ASSET_MISMATCH');
+const publicRequest=(fetcher,path)=>fetcher(target.origin+path,{redirect:'error',signal:AbortSignal.timeout(20000)});
+const cacheStatuses=new Set(['HIT','MISS','BYPASS','DYNAMIC','EXPIRED','STALE','REVALIDATED','UPDATING']);
+function assetFailure(path,reason,response){
+ const status=Number.isInteger(response?.status) && response.status>=100 && response.status<=599?response.status:null;
+ const cache=response?.headers.get('cf-cache-status');
+ return Object.assign(Error('PUBLIC_ASSET_MISMATCH'),{
+  publicAsset:{path,reason,status,cache:cacheStatuses.has(cache)?cache:null}
+ });
+}
+async function checkPublicAsset(fetcher,path,sha256){
+ let response;
+ try{response=await publicRequest(fetcher,path);}catch{throw assetFailure(path,'FETCH_FAILED');}
+ if(!response.ok)throw assetFailure(path,'HTTP_STATUS',response);
+ let bytes;
+ try{bytes=new Uint8Array(await response.arrayBuffer());}catch{throw assetFailure(path,'BODY_READ_FAILED',response);}
+ if(hex(bytes)!==sha256)throw assetFailure(path,'BODY_HASH',response);
+ if(path==='/' && !response.headers.get('content-security-policy')?.includes("frame-ancestors 'none'")){
+  throw assetFailure(path,'ROOT_CSP',response);
  }
+}
+export async function verifyPublicAssets(directory,{fetcher=fetch}={}){
+ const receipt=verifyRelease(directory);
+ const index=receipt.files.find(f=>f.path==='public/local/index.html');
+ await checkPublicAsset(fetcher,'/',index.sha256);
+ for(const f of receipt.files.filter(f=>f.path.startsWith('public/') && f.path!=='public/manifest.json')){
+  await checkPublicAsset(fetcher,'/'+f.path.slice(7),f.sha256);
+ }
+ return receipt;
+}
+export async function verifyPublic(directory,{fetcher=fetch}={}){
+ const receipt=await verifyPublicAssets(directory,{fetcher});
+ const get=path=>publicRequest(fetcher,path);
  const config=await get('/rec-config.mjs');requireThat(config.ok && (await config.text())==='export default Object.freeze('+JSON.stringify({apiBase:target.origin})+');','WRONG_PUBLIC_ORIGIN');
  for(const path of ['/.env','/manifest.json','/worker.mjs'])requireThat((await get(path)).status===404,'PRIVATE_FILE_EXPOSED');
  for(const path of ['/api','/auth/start']){
@@ -100,7 +125,7 @@ export async function publish(directory,{env=process.env,fetcher=fetch,deploy}={
  requireThat(pre.oauthConfigured===post.oauthConfigured && pre.backendConfigured===post.backendConfigured && pre.bootstrapConfigured===post.bootstrapConfigured && pre.phoneBootstrapConfigured===post.phoneBootstrapConfigured && JSON.stringify(pre.bindingTypes)===JSON.stringify(post.bindingTypes),'OAUTH_CONFIGURATION_CHANGED');
  const logs=await cloudflareRead(workerPath+'/script-settings',token,fetcher,'POST_LOG_SETTINGS');
  checkLogSettings(logs);
- return verifyPublic(directory,{fetcher,oauthConfigured:post.oauthConfigured});
+ return verifyPublic(directory,{fetcher});
 }
 export function runDeployment(config,{env=process.env,spawn=spawnSync}={}){
  const temp=mkdtempSync(tmpdir()+'/rec-wrangler-logs-');
@@ -112,6 +137,15 @@ export function runDeployment(config,{env=process.env,spawn=spawnSync}={}){
  }finally{rmSync(temp,{recursive:true,force:true});}
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
- try{const result=await publish(process.argv[2],{deploy:async config=>runDeployment(config)});console.log(JSON.stringify(result));if(process.env.GITHUB_STEP_SUMMARY)appendFileSync(process.env.GITHUB_STEP_SUMMARY,`Interface REC vérifiée : ${result.url}\n\nBundle SHA-256 : ${result.sha256}\n\nBackend REC actif.\n`);}
- catch(e){const known=['MANUAL_MAIN_REC_REQUIRED','WRONG_RELEASE_SOURCE','RELEASE_HASH_MISMATCH','WRONG_RELEASE_TARGET_OR_FLAGS','MISSING_RELEASE_HASH','MISSING_REC_TOKEN','WORKER_SUBDOMAIN_NOT_ENABLED','REC_BACKEND_NOT_ACTIVE','UNEXPECTED_EXISTING_BINDING','WRONG_DURABLE_OBJECT','MISSING_DEPLOYED_BINDING','OAUTH_CONFIGURATION_INCOMPLETE','OAUTH_CONFIGURATION_CHANGED','UNEXPECTED_LOG_COLLECTION','WORKER_DEPLOY_FAILED','PUBLIC_ASSET_MISMATCH','WRONG_PUBLIC_ORIGIN','PRIVATE_FILE_EXPOSED','PRIVATE_ENTRY_NOT_CLOSED'];console.error('REC_WORKER_STOP '+((known.includes(e.message)?e.message:cloudflareReadErrorCode(e)) || 'PUBLICATION_NOT_VERIFIED'));process.exitCode=1;}
+ try{
+  if(process.argv[2]==='--verify-public-assets'){
+   const receipt=await verifyPublicAssets(process.argv[3]);
+   console.log(JSON.stringify({status:'verified_public_assets',sha256:receipt.sha256}));
+  }else{
+   const result=await publish(process.argv[2],{deploy:async config=>runDeployment(config)});
+   console.log(JSON.stringify(result));
+   if(process.env.GITHUB_STEP_SUMMARY)appendFileSync(process.env.GITHUB_STEP_SUMMARY,`Interface REC vérifiée : ${result.url}\n\nBundle SHA-256 : ${result.sha256}\n\nBackend REC actif.\n`);
+  }
+ }
+ catch(e){const known=['MANUAL_MAIN_REC_REQUIRED','WRONG_RELEASE_SOURCE','RELEASE_HASH_MISMATCH','WRONG_RELEASE_TARGET_OR_FLAGS','MISSING_RELEASE_HASH','MISSING_REC_TOKEN','WORKER_SUBDOMAIN_NOT_ENABLED','REC_BACKEND_NOT_ACTIVE','UNEXPECTED_EXISTING_BINDING','WRONG_DURABLE_OBJECT','MISSING_DEPLOYED_BINDING','OAUTH_CONFIGURATION_INCOMPLETE','OAUTH_CONFIGURATION_CHANGED','UNEXPECTED_LOG_COLLECTION','WORKER_DEPLOY_FAILED','PUBLIC_ASSET_MISMATCH','WRONG_PUBLIC_ORIGIN','PRIVATE_FILE_EXPOSED','PRIVATE_ENTRY_NOT_CLOSED'];console.error('REC_WORKER_STOP '+((known.includes(e.message)?e.message:cloudflareReadErrorCode(e)) || 'PUBLICATION_NOT_VERIFIED')+(e.publicAsset?' '+JSON.stringify(e.publicAsset):''));process.exitCode=1;}
 }

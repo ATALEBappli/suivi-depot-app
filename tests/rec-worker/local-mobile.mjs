@@ -84,6 +84,13 @@ try{for(const width of [1440,390,320]){
   await value('activity').selectOption(activity);
   await value('category').selectOption(category);
   await value('operationDate').fill('2026-11-20');
+  const dateFits=await value('operationDate').evaluate(input=>{
+   const date=input.getBoundingClientRect();
+   const label=input.parentElement.getBoundingClientRect();
+   const form=input.form.getBoundingClientRect();
+   return date.left>=Math.max(label.left,form.left)-1 && date.right<=Math.min(label.right,form.right)+1;
+  });
+  assert.equal(dateFits,true,'Le champ Date doit tenir dans son libellé et son formulaire à '+width+' px');
   if(unit)await value('unit').selectOption(unit);
   if(period){await value('period').fill(period);assert.equal(await value('amount').inputValue(),'18000');}
   else await value('amount').fill('1000');

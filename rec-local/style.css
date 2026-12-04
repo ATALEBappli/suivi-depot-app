@@ -27,3 +27,16 @@
  .finance-fields,.finance-filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 1.1rem}
  .finance-fields>button{grid-column:1/-1;justify-self:start}
 }
+
+/* WebKit donne aux sélecteurs natifs une largeur intrinsèque. */
+.finance-fields label,.finance-fields input{min-width:0}
+.finance-fields input[type="date"],.finance-fields input[type="month"]{
+ display:block;
+ inline-size:100%;
+ max-inline-size:100%;
+}
+.finance-fields input[type="date"]::-webkit-date-and-time-value,
+.finance-fields input[type="month"]::-webkit-date-and-time-value{
+ min-inline-size:0;
+ text-align:left;
+}

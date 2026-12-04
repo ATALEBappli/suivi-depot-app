@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,readlinkSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createRelease,verifyRelease,target,releaseConfig} from '../../rec-worker/release.mjs';
-import {publish,gate,checkSettings,cloudflareRead,verifyPublic,runDeployment,cloudflareReadErrorCode,checkLogSettings} from '../../rec-worker/publish.mjs';
+import {publish,gate,checkSettings,cloudflareRead,verifyPublic,verifyPublicAssets,runDeployment,cloudflareReadErrorCode,checkLogSettings} from '../../rec-worker/publish.mjs';
 import {hex} from '../../rec-server/security.mjs';
 const sha=JSON.parse(readFileSync(new URL('../../rec-server/public/manifest.json',import.meta.url))).sourceSha,token='FICTITIOUS_TOKEN_TEST_ONLY';
 function candidate(){const root=mkdtempSync(tmpdir()+'/rec-publication-');mkdirSync(root+'/compiled');writeFileSync(root+'/compiled/worker.js','// Fictitious compiled script for integrity tests only.\n'.repeat(5));const out=root+'/release',receipt=createRelease({bundle:root+'/compiled',publicDirectory:new URL('../../rec-server/public',import.meta.url).pathname,output:out,sourceSha:sha});return {root,out,receipt};}
@@ -170,4 +170,31 @@ test('migration locale : OAuth facultatif, couple HMAC/URL épinglé, bootstrap 
  const deployment='FICTITIOUS_REC_DEPLOYMENT',deploymentPin=hex(deployment),backend=[{name:'REC_APPS_SCRIPT_URL',type:'plain_text',text:'https://script.google.com/macros/s/'+deployment+'/exec'},{name:'REC_GATEWAY_KEY',type:'secret_text'}];
  const settings=checkSettings({bindings:[bindings()[2],...backend,{name:'REC_BOOTSTRAP_ADMIN',type:'secret_text'}]},{deploymentPin});assert.equal(settings.oauthConfigured,false);assert.equal(settings.backendConfigured,true);assert.equal(settings.bootstrapConfigured,true);
  assert.throws(()=>checkSettings({bindings:[{name:'REC_BOOTSTRAP_ADMIN',type:'plain_text',text:'FICTITIOUS'}]}),/UNEXPECTED_EXISTING_BINDING/);assert.equal(releaseConfig().keep_vars,true);assert.equal(releaseConfig().vars.REC_AUTH_MODE,'local');
+});
+
+test('vérification publique en lecture seule : identifie route, contenu ou CSP sans journaliser les réponses',async()=>{
+ const c=candidate();
+ try{
+  const csp="frame-ancestors 'none'";
+  const read=(path,headers={})=>new Response(readFileSync(c.out+'/public'+(path==='/'?'/local/index.html':path)),
+   {headers:{'Content-Security-Policy':csp,...headers}});
+  for(const item of [
+   {path:'/',reason:'ROOT_CSP',response:()=>read('/',{'Content-Security-Policy':"frame-ancestors 'self'"}),status:200,cache:null},
+   {path:'/local/style.css',reason:'BODY_HASH',response:()=>new Response(token,{headers:{'CF-Cache-Status':'HIT'}}),status:200,cache:'HIT'},
+   {path:'/referentiel/index.html',reason:'HTTP_STATUS',response:()=>new Response(token,{status:404,headers:{'CF-Cache-Status':token}}),status:404,cache:null},
+   {path:'/',reason:'FETCH_FAILED',response:()=>{throw Error(token);},status:null,cache:null},
+   {path:'/local/app.mjs',reason:'BODY_READ_FAILED',response:()=>new Response(new ReadableStream({start(controller){controller.error(Error(token));}})),status:200,cache:null}
+  ]){
+   await assert.rejects(verifyPublicAssets(c.out,{fetcher:async(url,options)=>{
+    const {origin,pathname}=new URL(url);
+    assert.equal(origin,target.origin);assert.equal(options.method,undefined);assert.equal(options.redirect,'error');
+    return pathname===item.path?item.response():read(pathname);
+   }}),error=>{
+    assert.equal(error.message,'PUBLIC_ASSET_MISMATCH');
+    assert.deepEqual(error.publicAsset,{path:item.path,reason:item.reason,status:item.status,cache:item.cache});
+    assert.doesNotMatch(JSON.stringify(error),/FICTITIOUS_TOKEN_TEST_ONLY/);
+    return true;
+   });
+  }
+ }finally{rmSync(c.root,{recursive:true,force:true});}
 });
