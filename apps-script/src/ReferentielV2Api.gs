@@ -77,7 +77,7 @@ function _v2Write_(body) {
     const l=_v2Load_(), serialized=JSON.stringify(body), prior=l.requests.find(r=>r.id===body.requestId);
     if(prior){if(prior.request!==serialized)throw new Error('IDEMPOTENCY_CONFLICT');return {ok:true,revision:prior.revision,replayed:true};}
     if(l.revision!==body.expectedRevision)throw new Error('STALE_REVISION');
-    const ctx={actor,now:new Date().toISOString(),today:_v2Today_(),requireSite:!!_recVerifiedActor_,id:()=>Utilities.getUuid()};
+    const ctx={actor,now:new Date().toISOString(),today:_v2Today_(),requireSite:actor.startsWith('local:'),id:()=>Utilities.getUuid()};
     let next;
     if(body.action==='v2.import') {
       if(body.command!==undefined)throw new Error('INVALID_REQUEST');
