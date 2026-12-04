@@ -32,7 +32,7 @@ test('catalogue administrateur, catégories spécifiques, révisions et aperçu 
 test('garde-fous local non activé, ancien OAuth, rôle falsifié, cible étrangère et nonce rejoué',()=>{for(const properties of [{REC_LOCAL_AUTH_ENABLED:'0'},{REC_AUTH_MODE:'oauth'},{APP_ENV:'PROD'},{SPREADSHEET_ID:'PROD_FICTIF'}]){const r=setup(properties),before=JSON.stringify(r.tables);assert.equal(signed(r,{action:'finance.write',transaction:tx}).ok,false);assert.equal(JSON.stringify(r.tables),before);}const r=setup();for(const change of [{version:1,actor:{email:'fictif@example.invalid',sub:'fictif'}},{actor:{id,role:'superadmin',authVersion:1}},{timestamp:1},{actor:{id,role:'admin',authVersion:0}}])assert.equal(signed(r,{action:'rec.reference'},'admin',change).ok,false);const fixed={nonce:'a'.repeat(43)};assert.equal(signed(r,{action:'rec.reference'},'reader',fixed).ok,true);assert.equal(signed(r,{action:'rec.reference'},'reader',fixed).ok,false);});
 test('écritures financières désactivées : aucune création de journal ni mutation historique',()=>{const r=setup({REC_FINANCE_ENABLED:'0'}),before=JSON.stringify(r.tables);const p=signed(r,{action:'finance.preview',transaction:tx},'manager');assert.equal(p.ok,true);assert.equal(signed(r,{action:'finance.write',transaction:tx,expectedRevision:0,previewHash:p.previewHash,requestId:'blocked-fictif'},'manager').ok,false);assert.equal(JSON.stringify(r.tables),before);assert.deepEqual(r.writes,[]);});
 test('formulaire unique : caution dans les deux sens et dépenses HEADM, charges, famille',()=>{
- const r=setup(),history=JSON.stringify(r.tables.transactions);
+ const r=setup({REC_LEGACY_SITELESS_CHARGES:'1'}),history=JSON.stringify(r.tables.transactions);
  const {unit,period,...generic}=tx;
  const cases=[
   {...generic,category:'caution',unit:'05'},
@@ -56,7 +56,7 @@ test('formulaire unique : caution dans les deux sens et dépenses HEADM, charges
  assert.equal(signed(r,{action:'finance.preview',transaction:{...cases[1],unit:'50'}},'manager').error,'INVALID_REFERENCE');
 });
 test('la référence V2 fournit nom, prénom et bail ; une caution peut être restituée après le départ',()=>{
- const r=setup({REFERENTIEL_V2:'1'}),logement={numero:'05',type:'F3',etage:'RDC',actif:true};
+ const r=setup({REFERENTIEL_V2:'1'}),logement={siteId:'depot',numero:'05',type:'F3',etage:'RDC',actif:true};
  function command(action,data){
   const expectedRevision=signed(r,{action:'v2.read'}).revision;
   const result=signed(r,{action:'v2.write',expectedRevision,requestId:'commande-'+expectedRevision,command:{action,data}});
@@ -91,4 +91,233 @@ test('une nouvelle demande ne peut pas réenregistrer le même loyer, et la repr
  const data=signed(r,{action:'finance.read'});
  assert.equal(signed(r,{action:'finance.configure',expectedRevision:data.revision,requestId:'catalogue-fictif-3',categories:data.categories.filter(c=>c.id!=='loyer')}).ok,true);
  assert.equal(signed(r,body,'manager').replayed,true);
+});
+
+test('multisite : mêmes numéros, locaux, site obligatoire et transition du vieux frontend',()=>{
+ const r=setup({REFERENTIEL_V2:'1'});
+ const read=()=>signed(r,{action:'v2.read'});
+ const write=(action,data)=>{
+  const response=signed(r,{action:'v2.write',expectedRevision:read().revision,requestId:randomUUID(),command:{action,data}});
+  return response;
+ };
+ const unit=(siteId,numero,type='F2',disponibilite='libre')=>write('logement',{siteId,numero,type,actif:true,disponibilite});
+ assert.equal(unit('depot','01').ok,true);
+ assert.equal(unit('headm','01').ok,true);
+ assert.equal(unit('depot','1').error,'INVALID_LOGEMENT');
+ assert.equal(unit('depot','L01','Local').ok,true);
+ assert.equal(unit('headm','L01','Local','construction').ok,true);
+ assert.equal(write('locataire',{nom:'Fictif Locataire'}).ok,true);
+ const {logements,locataires}=read().state;
+ const bail=logementId=>write('bail',{logementId,locataireId:locataires[0].id,statut:'actif',arrivee:'2025-01-01',loyer:18000});
+ assert.equal(bail(logements[3].id).error,'INACTIVE_ENTITY');
+ for(const u of logements.slice(0,3))assert.equal(bail(u.id).ok,true);
+ assert.equal(bail(logements[1].id).error,'OVERLAPPING_BAILS');
+ assert.equal(write('logement',{...logements[0],siteId:'headm'}).error,'SITE_IN_USE');
+ const modern=signed(r,{action:'finance.read',multisite:true},'reader');
+ const old=signed(r,{action:'finance.read'},'reader');
+ assert.equal(old.rentals.some(u=>u.siteId==='headm'),false);
+ assert.equal(old.activities.some(a=>a.id==='headm-locatif'),false);
+ assert.equal(modern.rentals.find(u=>u.num==='02').siteId,'depot');
+ for(const u of modern.rentals.filter(u=>u.bailId)){
+  const {unit,...base}=tx;
+  const transaction={...base,siteId:u.siteId,bienId:u.bienId,bailId:u.bailId,
+   ...(u.siteId==='headm'?{activity:'headm-locatif',category:'headm-loyer'}:{})};
+  const preview=signed(r,{action:'finance.preview',transaction},'manager');
+  assert.equal(preview.ok,true);
+  assert.equal(preview.transaction.bienId,u.bienId);
+  assert.equal(signed(r,{action:'finance.preview',transaction:{...transaction,siteId:'other'}},'manager').error,'INVALID_REFERENCE');
+  assert.equal(signed(r,{action:'finance.preview',transaction:{...transaction,bailId:'unrelated'}},'manager').error,'INVALID_REFERENCE');
+  assert.equal(signed(r,{action:'finance.write',transaction,expectedRevision:preview.revision,previewHash:preview.previewHash,requestId:randomUUID()},'manager').ok,true);
+ }
+ assert.equal(signed(r,{action:'finance.read',multisite:true}).transactions.length,3);
+});
+
+test('création manuelle d’activité et édition individuelle du catalogue avec liens historiques',()=>{
+ const r=setup({REFERENTIEL_V2:'1'});
+ assert.equal(signed(r,{action:'v2.write',expectedRevision:0,requestId:randomUUID(),command:{action:'site',data:{nom:'Site fictif',actif:true}}}).ok,true);
+ const read=()=>signed(r,{action:'finance.read',multisite:true});
+ const initial=read();
+ const newSite=initial.sites.find(s=>s.nom==='Site fictif');
+ assert.equal(initial.activities.some(a=>a.siteId===newSite.id),false);
+ const configure=(change,expectedRevision=read().revision,requestId=randomUUID())=>signed(r,{action:'finance.configure',expectedRevision,requestId,...change});
+ assert.equal(configure({activity:{id:'custom-site',siteId:newSite.id,label:'Locatif fictif'}}).ok,true);
+ assert.equal(read().categories.some(c=>c.activity==='custom-site'),false);
+ const category={id:'custom-rent',activity:'custom-site',label:' Mensualité   fictive ',behavior:'rent',active:true,sense:'in',order:2,subcategories:[]};
+ const requestId=randomUUID(),revision=read().revision;
+ assert.equal(configure({category},revision,requestId).ok,true);
+ assert.equal(configure({category},revision,requestId).replayed,true);
+ assert.equal(configure({category:{...category,label:'Mensualité fictive'}},revision,requestId).error,'IDEMPOTENCY_CONFLICT');
+ assert.equal(configure({category:{...category,id:'another-rent',label:'mensualité fictive'}}).error,'INVALID_CATALOG');
+ assert.equal(configure({category:{...category,active:false}},revision).error,'STALE_REVISION');
+ assert.equal(configure({category:{...category,active:false}}).ok,true);
+ assert.equal(read().categories.find(c=>c.id===category.id).active,false);
+ assert.equal(configure({category}).ok,true);
+ const old=signed(r,{action:'finance.read'},'reader');
+ assert.equal(old.categories.some(c=>c.id===category.id),false);
+});
+
+test('historique V1 isolé et rapprochement explicite sur fixtures sans TEST REC',()=>{
+ const r=setup();
+ const row=['Entrée','2026-11-20',18000,'APP','FICTIF','APP 01','FICTIF','','2026-11','cash',''];
+ const other=['Sortie','2026-11-20',1200,'Divers','FICTIF','','','','','cash',''];
+ r.tables.transactions.push(row,row,other);
+ const history=JSON.stringify(r.tables.transactions);
+ const source=()=>signed(r,{action:'finance.read',source:'v1',multisite:true},'reader');
+ const a=source(), b=source();
+ assert.deepEqual(a.transactions,b.transactions);
+ assert.equal(a.transactions.every(t=>t.source==='v1' && t.testOnly===false),true);
+ assert.equal(new Set(a.transactions.map(t=>t.id)).size,a.transactions.length);
+ assert.equal(a.transactions.at(-1).siteStatus,'unknown');
+ assert.equal(a.transactions.at(-2).siteId,'depot');
+ assert.equal(signed(r,{action:'finance.read',multisite:true},'reader').transactions.length,0);
+ const v1=a.transactions.at(-2), real={...v1,source:'v2',id:'v2:fixture-real'}, fixtureTest={...real,id:'v2:fixture-test',testOnly:true};
+ const pair={v1Id:v1.id,v2Id:real.id};
+ const result=r.api._recConsolidateReal_(a.transactions,[real,fixtureTest],[pair]);
+ assert.equal(result.length,a.transactions.length);
+ assert.equal(result.some(t=>t.testOnly || t.id===real.id),false);
+ assert.throws(()=>r.api._recConsolidateReal_([v1],[real],[pair,pair]),/INVALID_RECONCILIATION/);
+ assert.equal(JSON.stringify(r.tables.transactions),history);
+ assert.deepEqual(r.writes,[]);
+});
+
+test('rejeu ancien sans sites, fermeture et restitution après départ sur un local indisponible',()=>{
+ const r=setup({REFERENTIEL_V2:'1'});
+ const read=()=>signed(r,{action:'v2.read'});
+ const write=(action,data)=>signed(r,{action:'v2.write',expectedRevision:read().revision,requestId:randomUUID(),command:{action,data}});
+ assert.equal(write('logement',{numero:'01',siteId:'depot',type:'F2',actif:true}).ok,true);
+ const old=r.tables.v2_referentiel_commits[1];
+ const previousDelta=JSON.parse(old[3]);delete previousDelta.sites;delete previousDelta.logements[0].siteId;old[3]=JSON.stringify(previousDelta);
+ assert.equal(read().state.logements[0].numero,'01');
+ assert.equal(write('logement',{siteId:'headm',numero:'L01',type:'Local',actif:true}).ok,true);
+ const logementId=read().state.logements[1].id;
+ assert.equal(write('nouvelleLocation',{
+  locataire:{nom:'Fictif Atomique',prenom:'Camille'},
+  bail:{logementId,statut:'actif',arrivee:'2025-01-01',loyer:15000,cautionPrevue:12000}
+ }).ok,true);
+ const b=read().state.baux[0],{devise,...fields}=b;
+ const preview=transaction=>signed(r,{action:'finance.preview',transaction},'manager');
+ const caution={direction:'out',activity:'headm-locatif',category:'headm-caution',siteId:'headm',bienId:logementId,bailId:b.id,
+  operationDate:'2026-11-20',amount:12000,payment:'bank'};
+ const p=preview(caution);
+ assert.equal(p.ok,true);
+ assert.equal(write('bail',{...fields,statut:'termine',depart:'2026-06-01'}).ok,true);
+ const local=read().state.logements[1];
+ assert.equal(write('logement',{...local,disponibilite:'indisponible'}).ok,true);
+ assert.equal(signed(r,{action:'finance.write',transaction:caution,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()},'manager').error,'PREVIEW_CHANGED');
+ assert.equal(preview(caution).ok,true);
+ assert.equal(preview({...caution,direction:'in'}).error,'INVALID_REFERENCE');
+ assert.equal(read().state.baux[0].cautionPrevue,12000);
+ assert.equal(read().state.loyers[0].montant,15000);
+});
+
+test('charges avec exactement un site et Famille sans site explicite',()=>{
+ const r=setup({REFERENTIEL_V2:'1'});
+ const preview=transaction=>signed(r,{action:'finance.preview',transaction},'manager');
+ const base={direction:'out',activity:'charges',category:'entretien',operationDate:'2026-11-20',amount:500,payment:'cash'};
+ assert.equal(preview({...base,siteId:['depot','headm']}).error,'INVALID_REFERENCE');
+ assert.equal(preview({...base,siteId:''}).error,'INVALID_REFERENCE');
+ assert.equal(preview({...base,siteId:'depot'}).transaction.siteId,'depot');
+ assert.equal(preview({...base,siteId:'headm'}).transaction.siteId,'headm');
+ const transaction={...base,activity:'famille',category:'divers',siteId:''};
+ const p=preview(transaction);
+ assert.equal(p.ok,true);
+ assert.equal(signed(r,{action:'finance.write',transaction,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()},'manager').ok,true);
+ assert.equal(signed(r,{action:'finance.read',multisite:true}).transactions[0].siteStatus,'none');
+});
+
+test('AN01 : seul un ancien import corroboré reçoit Dépôt, sans écriture au rejeu',()=>{
+ const r=setup({REFERENTIEL_V2:'1'});
+ const read=()=>signed(r,{action:'v2.read'});
+ const write=(action,data)=>signed(r,{action:'v2.write',expectedRevision:read().revision,requestId:randomUUID(),command:{action,data}});
+ const rows=[{num:'01',type:'F3',etage:'RDC',locataire:'LOCATAIRE FICTIF 1',loyer:18000},
+  {num:'02',type:'F2',etage:'RDC',locataire:'Origine inconnue',loyer:18000}];
+ const simulated=signed(r,{action:'v2.simulate',rows});
+ assert.equal(signed(r,{action:'v2.import',rows,expectedRevision:0,preview:simulated.preview,requestId:randomUUID()}).ok,true);
+ const previous=r.tables.v2_referentiel_commits[1], delta=JSON.parse(previous[3]);delete delta.sites;
+ for(const u of delta.logements)delete u.siteId;
+ previous[3]=JSON.stringify(delta);
+ assert.equal(write('logement',{numero:'03',type:'F3',actif:true}).error,'INVALID_SITE');
+ assert.equal(write('logement',{numero:'03',type:'F3',siteId:'depot',actif:true}).ok,true);
+ const manual=r.tables.v2_referentiel_commits[2], manualDelta=JSON.parse(manual[3]);
+ delete manualDelta.logements[0].siteId;manual[3]=JSON.stringify(manualDelta);
+ const before=JSON.stringify(r.tables);
+ const units=read().state.logements;
+ assert.equal(units.find(u=>u.numero==='01').siteId,'depot');
+ assert.equal(units.find(u=>u.numero==='02').siteId,undefined);
+ assert.equal(units.find(u=>u.numero==='03').siteId,undefined);
+ const finance=signed(r,{action:'finance.read',multisite:true});
+ assert.equal(finance.rentals.find(u=>u.num==='02' && u.bailId).siteId,null);
+ assert.equal(signed(r,{action:'v2.simulate',rows:[rows[1]]}).report.conflits,1);
+ assert.equal(JSON.stringify(r.tables),before);
+});
+
+test('AN02 : capacité du catalogue avant append, défauts HEADM inclus et lecture des anciens catalogues',()=>{
+ const r=setup();
+ const read=()=>signed(r,{action:'finance.read',multisite:true});
+ const legacy=Array.from({length:98},(_,i)=>({id:'cat-'+i,activity:'famille',label:'Catégorie '+i,subcategories:[]}));
+ const config=(change)=>signed(r,{action:'finance.configure',expectedRevision:read().revision,requestId:randomUUID(),...change});
+ assert.equal(config({categories:legacy}).ok,true);
+ const before=JSON.stringify(r.tables.rec_finance_commits);
+ assert.equal(config({category:{id:'too-many',activity:'famille',label:'En trop',subcategories:[]}}).error,'INVALID_CATALOG');
+ assert.equal(config({categories:[...legacy,{id:'too-many',activity:'famille',label:'En trop',subcategories:[]}]}).error,'INVALID_CATALOG');
+ assert.equal(read().categories.length,100);
+ assert.equal(read().categories.filter(c=>c.activity==='headm-locatif').length,2);
+ assert.equal(JSON.stringify(r.tables.rec_finance_commits),before);
+ assert.equal(config({category:{...legacy[0],label:'Modifiée'}}).ok,true);
+ const old=setup();
+ old.tables.rec_finance_commits=[['request_id','payload_json','created_at','actor'],
+  ['old-catalog',JSON.stringify({kind:'catalog',categories:[...legacy,{id:'extra-1',activity:'famille',label:'Extra 1',subcategories:[]},{id:'extra-2',activity:'famille',label:'Extra 2',subcategories:[]}]}),'','']];
+ assert.equal(signed(old,{action:'finance.read',multisite:true}).categories.length,102);
+});
+
+test('AN03 : la fenêtre temporaire accepte seulement le format ancien, puis la fermeture interdit un nouvel append',()=>{
+ const r=setup();
+ const transaction={direction:'out',activity:'charges',category:'entretien',operationDate:'2026-11-20',amount:500,payment:'cash'};
+ const preview=change=>signed(r,{action:'finance.preview',transaction,...change},'manager');
+ assert.equal(preview().error,'INVALID_REFERENCE');
+ r.props.REC_LEGACY_SITELESS_CHARGES='1';
+ assert.equal(preview({multisite:true}).error,'INVALID_REFERENCE');
+ assert.equal(preview({transaction:{...transaction,siteId:''}}).error,'INVALID_REFERENCE');
+ const p=preview();
+ assert.equal(p.ok,true);
+ r.props.REC_LEGACY_SITELESS_CHARGES='0';
+ const write={action:'finance.write',transaction,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()};
+ assert.equal(signed(r,write,'manager').error,'INVALID_REFERENCE');
+ assert.deepEqual(r.writes,[]);
+ r.props.REC_LEGACY_SITELESS_CHARGES='1';
+ assert.equal(signed(r,write,'manager').ok,true);
+ r.props.REC_LEGACY_SITELESS_CHARGES='0';
+ assert.equal(signed(r,write,'manager').replayed,true);
+});
+
+test('AN04 : transfert refusé pour finance V1 ou V2 seule et autorisé sans référence',()=>{
+ const r=setup({REFERENTIEL_V2:'1'});
+ const read=()=>signed(r,{action:'v2.read'});
+ const write=data=>signed(r,{action:'v2.write',expectedRevision:read().revision,requestId:randomUUID(),command:{action:'logement',data}});
+ // A movement using only the number predates creation of a V2 property or lease.
+ const p=signed(r,{action:'finance.preview',transaction:tx},'manager');
+ assert.equal(p.ok,true);
+ assert.equal(signed(r,{action:'finance.write',transaction:tx,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()},'manager').ok,true);
+ r.tables.transactions.push(['Entrée','2026-11-20',1000,'APP','','APP 02 F2','','','','','']);
+ for(const numero of ['01','02','03'])assert.equal(write({numero,siteId:'depot',type:'F2',actif:true}).ok,true);
+ const by=(n)=>read().state.logements.find(u=>u.numero===n);
+ for(const n of ['01','02'])assert.equal(write({...by(n),siteId:'headm'}).error,'SITE_IN_USE');
+ assert.equal(write({...by('01'),numero:'04'}).ok,true);
+ assert.equal(write({...by('04'),siteId:'headm'}).error,'SITE_IN_USE');
+ assert.equal(write({...by('03'),siteId:'headm'}).ok,true);
+ assert.equal(signed(r,{action:'finance.read',multisite:true}).transactions[0].siteId,'depot');
+});
+
+test('AN05 : code local unique et marqueur explicite, cas ambigus inchangés',()=>{
+ const r=setup();
+ r.tables.config_locaux.push(['L01','Commerce fictif','',0]);
+ const row=(local,person)=>['Entrée','2026-11-20',1000,'Locaux','',local,'','','','',person];
+ r.tables.transactions.splice(1,Infinity,row('LOC L01 Commerce fictif','Dépôt'),row('L01','HEADM'),
+  row('LOC L01 Commerce fictif',''),row('LOC L99 Commerce fictif','Dépôt'),row('L01','Cité Peret'));
+ const before=JSON.stringify(r.tables);
+ const records=signed(r,{action:'finance.read',source:'v1',multisite:true}).transactions;
+ assert.deepEqual(records.map(t=>t.siteId),['depot','headm',null,null,null]);
+ assert.deepEqual(records.map(t=>t.siteStatus),['known','known','unknown','unknown','unknown']);
+ assert.equal(JSON.stringify(r.tables),before);
+ assert.deepEqual(r.writes,[]);
 });

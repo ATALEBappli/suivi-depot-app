@@ -40,3 +40,14 @@
  min-inline-size:0;
  text-align:left;
 }
+
+#nav button[aria-current="page"]{background:#102f45;box-shadow:inset 0 -3px #ffdb8c}
+dialog{width:min(42rem,calc(100% - 1.5rem));max-height:90dvh;padding:1rem;border:1px solid #c4d4df;border-radius:.9rem;color:inherit}
+dialog::backdrop{background:#102f4577}
+dialog form{padding:0;border:0;box-shadow:none;margin:0}
+dialog label,dialog input{min-width:0}
+dialog input[type="date"]{inline-size:100%;max-inline-size:100%}
+dialog input[type="date"]::-webkit-date-and-time-value{min-inline-size:0;text-align:left}
+#view details{margin:.65rem 0;padding:.6rem;border:1px solid #e0e8ef;border-radius:.6rem}
+#view summary{cursor:pointer;font-weight:650}
+.scroll td,.scroll th{white-space:nowrap}

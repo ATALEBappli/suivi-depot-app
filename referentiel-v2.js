@@ -1,6 +1,11 @@
 /* Paramétrage partagé entre serveur local fictif et HtmlService privé REC. */
 (() => {
   'use strict';
+  if(new URLSearchParams(location.search).has('rec-reprise')){
+    for(const id of ['locataire-form','logement-form','bail-form','reference-form']){
+      document.getElementById(id).closest('section').hidden=true;
+    }
+  }
   const N=ReferentielV2.normalizers;
   const tenantName=t=>[t?.prenom,t?.nom].filter(Boolean).join(' ');
   const errors={INVALID_IMPORT:'Le fichier doit contenir entre 1 et 5 000 logements.',AMBIGUOUS_TENANT:'Plusieurs fiches correspondent à ce locataire. Vérifiez le référentiel avant import.',INVALID_TEXT:'Un champ obligatoire est vide ou contient une valeur interdite.',INVALID_AMOUNT:'Montant invalide : utiliser un nombre positif ou nul avec deux décimales maximum.',INVALID_DATE:'Date invalide.',OVERLAPPING_BAILS:'Une location existe déjà sur cette période. Renseignez son départ avant de créer la suivante.',INVALID_RENT_EFFECT:'La date du nouveau loyer doit être aujourd’hui ou ultérieure, après les versions existantes.',DUPLICATE_TENANT:'Ce locataire existe déjà.',INVALID_LOGEMENT:'Numéro déjà utilisé ou logement invalide.',INVALID_TENANT:'Fiche locataire invalide.',INACTIVE_ENTITY:'Le logement est indisponible ou le locataire est archivé.',ACTIVE_LEASE_CONFLICT:'Terminez le bail actif avant de mettre le logement en travaux ou d’archiver une fiche.',DUPLICATE_NUMBER:'Deux lignes portent le même numéro après normalisation.',INACTIVE_OR_UNKNOWN_REFERENCE:'Type ou étage absent des valeurs actives. Vérifiez le Paramétrage.',DUPLICATE_REFERENCE:'Cette valeur existe déjà.',REFERENCE_IN_USE:'Cette valeur est utilisée : elle peut être désactivée, mais pas renommée.',V2_DISABLED:'Les écritures V2 ne sont pas activées en REC.',STALE_REVISION:'Le référentiel a changé. Actualisez puis recommencez.',IMPORT_CONFLICT:'Import en conflit : aucune donnée remplacée.'};

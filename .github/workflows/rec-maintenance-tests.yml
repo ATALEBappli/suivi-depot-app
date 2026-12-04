@@ -27,3 +27,26 @@ jobs:
           mkdir -p work
           node rec-worker/release.mjs create /tmp/rec-worker-dry-run rec-server/public work/rec-worker-release "$GITHUB_SHA"
           node tests/rec-worker/release-smoke.mjs work/rec-worker-release "$GITHUB_SHA"
+  navigateurs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix rec-worker
+      - run: node rec-worker/prepare.mjs
+      - name: Installer Playwright et le navigateur de test
+        run: |
+          npm install --prefix "$RUNNER_TEMP/rec-playwright" playwright@1.65.2
+          "$RUNNER_TEMP/rec-playwright/node_modules/.bin/playwright" install --with-deps "${{ matrix.browser }}"
+      - name: Tester la recette locale sur fixtures
+        env:
+          REC_BROWSER: ${{ matrix.browser }}
+        run: NODE_PATH="$RUNNER_TEMP/rec-playwright/node_modules" node tests/rec-worker/local-mobile.mjs
