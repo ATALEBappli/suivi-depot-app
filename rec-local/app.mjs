@@ -546,8 +546,9 @@ function rentalView(parent,history){
  const results=node('div',null,parent);
  run(async()=>{
   const statusLine=node('p','Chargement du référentiel…',results,{role:'status'});
-  let ref=await read(referenceV2);
-  statusLine.remove();
+  let ref;
+  try{ref=await read(referenceV2);}
+  finally{statusLine.remove();}
   if(!parent.isConnected)return;
   let state=ref.state;
   let legacy=null;
