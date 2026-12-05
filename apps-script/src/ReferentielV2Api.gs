@@ -3,15 +3,8 @@ const V2_JOURNAL = 'v2_referentiel_commits';
 const V2_HEADER = ['revision','request_id','request_json','delta_json'];
 function _v2Today_() { return Utilities.formatDate(new Date(), 'Europe/Paris', 'yyyy-MM-dd'); }
 function _v2Enabled_() { return PropertiesService.getScriptProperties().getProperty('REFERENTIEL_V2') === '1'; }
-function _v2Book_() {
-  _checkedSheets_();
-  const p=PropertiesService.getScriptProperties();
-  const target=p.getProperty('REC_SPREADSHEET_ID');
-  if(_recVerifiedActor_ && target!==_recVerifiedActor_.targetId)throw new Error('INVALID_ENVIRONMENT');
-  return SpreadsheetApp.openById(target);
-}
-function _v2Load_() {
-  const sh=_v2Book_().getSheetByName(V2_JOURNAL);
+function _v2Load_(context = _sheetContext_()) {
+  const sh=context.sheet(V2_JOURNAL);
   if(!sh)return {state:ReferentielV2.empty(),revision:0,requests:[],sheet:null};
   const rows=sh.getDataRange().getValues();
   if(sh.getLastColumn()!==4 || JSON.stringify(rows.shift())!==JSON.stringify(V2_HEADER))throw new Error('INVALID_V2_SCHEMA');
@@ -28,7 +21,7 @@ function _v2Load_() {
     // A generic historical import is not proof of site. Match its original rows
     // and newly created entities against the immutable legacy Dépôt reference.
     if(request.action==='v2.import' && patch.logements.some(u=>!u.siteId)){
-      reference=reference ?? _readLegacyConfigLogements_().filter(u=>u.num && u.type && u.locataire);
+      reference=reference ?? _readLegacyConfigLogements_(context).filter(u=>u.num && u.type && u.locataire);
       for(const unit of patch.logements.filter(u=>!u.siteId && !state.logements.some(previous=>previous.id===u.id))){
         const bail=patch.baux.find(b=>b.logementId===unit.id);
         const tenant=bail && (patch.locataires.find(t=>t.id===bail.locataireId) || state.locataires.find(t=>t.id===bail.locataireId));
@@ -56,25 +49,26 @@ function _v2Actor_() {
   const owner=PropertiesService.getScriptProperties().getProperty('V2_ADMIN_EMAIL');
   if(!owner || !actor || actor!==owner)throw new Error('FORBIDDEN');return actor;
 }
-function _v2Read_() {
-  _v2Actor_();const loaded=_v2Load_();return {ok:true,active:_v2Enabled_(),canWrite:_v2Enabled_() && (!_recVerifiedActor_ || _recVerifiedActor_.role==='admin'),revision:loaded.revision,references:ReferentielV2.references(loaded.state),state:loaded.state};
+function _v2Read_(context) {
+  _v2Actor_();const loaded=_v2Load_(context);return {ok:true,active:_v2Enabled_(),canWrite:_v2Enabled_() && (!_recVerifiedActor_ || _recVerifiedActor_.role==='admin'),revision:loaded.revision,references:ReferentielV2.references(loaded.state),state:loaded.state};
 }
 function _v2Preview_(revision, rows) {
   const source=JSON.stringify({revision,source:ReferentielV2.fingerprint(rows)});
   return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, source, Utilities.Charset.UTF_8));
 }
-function _v2Simulate_(rows) {
-  _v2Actor_();const l=_v2Load_();
+function _v2Simulate_(rows,context) {
+  _v2Actor_();const l=_v2Load_(context);
   return {ok:true,revision:l.revision,preview:_v2Preview_(l.revision,rows),report:ReferentielV2.simulate(l.state,rows,_v2Today_())};
 }
-function _v2Write_(body) {
+function _v2Write_(body,context) {
   _object_(body,['action','requestId','expectedRevision','command','rows','preview']);
   const actor=_v2Actor_();
   if(!_v2Enabled_())throw new Error('V2_DISABLED');
   if(typeof body.requestId!=='string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/.test(body.requestId) || !Number.isInteger(body.expectedRevision) || body.expectedRevision<0)throw new Error('INVALID_REQUEST');
   const lock=LockService.getScriptLock();lock.waitLock(10000);
   try {
-    const l=_v2Load_(), serialized=JSON.stringify(body), prior=l.requests.find(r=>r.id===body.requestId);
+    context=context ?? _sheetContext_();
+    const l=_v2Load_(context), serialized=JSON.stringify(body), prior=l.requests.find(r=>r.id===body.requestId);
     if(prior){if(prior.request!==serialized)throw new Error('IDEMPOTENCY_CONFLICT');return {ok:true,revision:prior.revision,replayed:true};}
     if(l.revision!==body.expectedRevision)throw new Error('STALE_REVISION');
     const ctx={actor,now:new Date().toISOString(),today:_v2Today_(),requireSite:actor.startsWith('local:'),id:()=>Utilities.getUuid()};
@@ -88,7 +82,7 @@ function _v2Write_(body) {
       const edit=body.command?.action==='logement' && body.command.data;
       if(edit?.id && edit.siteId!==undefined){
         const before=l.state.logements.find(u=>u.id===edit.id);
-        if(before && before.siteId!==edit.siteId && _recSiteChangeBlocked_(l.state,before))throw Error('SITE_IN_USE');
+        if(before && before.siteId!==edit.siteId && _recSiteChangeBlocked_(l.state,before,context))throw Error('SITE_IN_USE');
       }
       next=ReferentielV2.apply(l.state,body.command,ctx);
     } else throw new Error('INVALID_ACTION');
@@ -96,7 +90,12 @@ function _v2Write_(body) {
     // Limite par cellule Sheets : refuser avant toute création ou écriture.
     if(serialized.length>45000 || patch.length>45000)throw new Error('COMMIT_TOO_LARGE');
     let sh=l.sheet;
-    if(!sh){sh=_v2Book_().insertSheet(V2_JOURNAL);sh.appendRow(V2_HEADER);}
+    if(!sh){
+      sh=context.insertSheet(V2_JOURNAL);
+      context.checkTarget();
+      sh.appendRow(V2_HEADER);
+    }
+    context.checkTarget();
     sh.appendRow([l.revision+1,body.requestId,serialized,patch]);
     return {ok:true,revision:l.revision+1};
   } finally {lock.releaseLock();}
@@ -108,20 +107,24 @@ function _v2Error_(err) {
 // Journal distinct des transactions opérationnelles, exclusivement fictif en REC.
 const REC_TEST_SHEET='rec_test_transactions';
 const REC_TEST_HEADER=['request_id','payload_json','created_at','actor'];
-function _recTestSheet_(create) {
+function _recTestSheet_(create,context) {
   if(!_recVerifiedActor_ || PropertiesService.getScriptProperties().getProperty('REC_TEST_TRANSACTIONS')!=='1')throw Error('FORBIDDEN');
-  const book=_v2Book_();let sheet=book.getSheetByName(REC_TEST_SHEET);
-  if(!sheet && create){sheet=book.insertSheet(REC_TEST_SHEET);sheet.appendRow(REC_TEST_HEADER);}
+  let sheet=context.sheet(REC_TEST_SHEET);
+  if(!sheet && create){
+    sheet=context.insertSheet(REC_TEST_SHEET);
+    context.checkTarget();
+    sheet.appendRow(REC_TEST_HEADER);
+  }
   if(sheet){const h=sheet.getRange(1,1,1,4).getValues()[0];if(sheet.getLastColumn()!==4 || JSON.stringify(h)!==JSON.stringify(REC_TEST_HEADER))throw Error('INVALID_TEST_SCHEMA');}
   return sheet;
 }
-function _recTestList_() {
-  const sh=_recTestSheet_(false);
+function _recTestList_(context) {
+  const sh=_recTestSheet_(false,context);
   if(!sh)return {ok:true,environment:'REC',testOnly:true,transactions:[]};
   const data=sh.getDataRange().getValues().slice(1);
   return {ok:true,environment:'REC',testOnly:true,transactions:data.map(r=>({...JSON.parse(r[1]),requestId:r[0],createdAt:r[2]}))};
 }
-function _recTestCreate_(body) {
+function _recTestCreate_(body,context) {
   if(_recVerifiedActor_?.role!=='admin' || !_v2Enabled_())throw Error('FORBIDDEN');
   _object_(body,['action','requestId','transaction']);
   if(typeof body.requestId!=='string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/.test(body.requestId))throw Error('INVALID_REQUEST');
@@ -135,11 +138,11 @@ function _recTestCreate_(body) {
   const amount=_amount_(tx.amount);if(amount<=0)throw Error('INVALID_TEST_TRANSACTION');
   const lock=LockService.getScriptLock();lock.waitLock(10000);
   try {
-    const sh=_recTestSheet_(false),rows=sh?sh.getDataRange().getValues().slice(1):[];
+    const sh=_recTestSheet_(false,context),rows=sh?sh.getDataRange().getValues().slice(1):[];
     const serialized=JSON.stringify(tx);
     const existing=rows.find(r=>r[0]===body.requestId);
     if(existing){if(existing[1]!==serialized)throw Error('IDEMPOTENCY_CONFLICT');return {ok:true,environment:'REC',testOnly:true,requestId:body.requestId,replayed:true};}
-    const state=_v2Load_().state;
+    const state=_v2Load_(context).state;
     const logement=state.logements.find(l=>l.id===tx.logementId && l.actif===true);
     const bail=state.baux.find(b=>b.id===tx.bailId && b.logementId===tx.logementId && b.locataireId===tx.locataireId && b.statut==='actif' &&
       (!b.arrivee || b.arrivee<=tx.operationDate) && (!b.depart || b.depart>tx.operationDate));
@@ -147,18 +150,22 @@ function _recTestCreate_(body) {
       state.baux.filter(b=>b.logementId===tx.logementId && b.statut==='actif' && (!b.arrivee || b.arrivee<=tx.operationDate) && (!b.depart || b.depart>tx.operationDate)).length!==1 ||
       !state.loyers.some(l=>l.bailId===tx.bailId && (!l.effet || l.effet<=tx.operationDate)))throw Error('INVALID_TEST_REFERENCE');
     if(serialized.length>10000)throw Error('INVALID_TEST_TRANSACTION');
-    const target=sh || _recTestSheet_(true);
+    const target=sh || _recTestSheet_(true,context);
+    context.checkTarget();
     target.appendRow([body.requestId,serialized,new Date().toISOString(),_recVerifiedActor_.email]);
     return {ok:true,environment:'REC',testOnly:true,requestId:body.requestId,replayed:false};
   } finally {lock.releaseLock();}
 }
 // Pont HtmlService privé : les mêmes contrôles serveur s'appliquent aux appels directs.
 function v2Client(body) {
+  return _v2Dispatch_(body);
+}
+function _v2Dispatch_(body,context) {
   try {
     if(!body || typeof body!=='object' || Array.isArray(body))throw new Error('INVALID_REQUEST');
-    if(body.action==='v2.read')return _v2Read_();
-    if(body.action==='v2.simulate')return _v2Simulate_(body.rows);
-    return _v2Write_(body);
+    if(body.action==='v2.read')return _v2Read_(context);
+    if(body.action==='v2.simulate')return _v2Simulate_(body.rows,context);
+    return _v2Write_(body,context);
   } catch(err) {return _v2Error_(err);}
 }
 
@@ -195,14 +202,22 @@ function _recGateway_(body) {
     if(['v2.simulate','v2.write','v2.import','rec.testTransaction.create','finance.configure'].includes(action) && user.role!=='admin')throw Error('FORBIDDEN');
     if(['finance.preview','finance.write'].includes(action) && !['admin','manager'].includes(user.role))throw Error('FORBIDDEN');
     _recVerifiedActor_={email:user.email,sub:user.sub,role:user.role,targetId};
-    _checkedSheets_();
+    // Avant le nonce, valider la cible et les schémas sans charger les journaux.
+    const context=_sheetContext_();
     const lock=LockService.getScriptLock();lock.waitLock(10000);
     try {
       const cache=CacheService.getScriptCache(),nonceKey='rec:'+request.nonce;
       if(cache.get(nonceKey))throw Error('FORBIDDEN');cache.put(nonceKey,'1',300);
     } finally {lock.releaseLock();}
     verified=true;
-    const response=action==='rec.status'?{ok:true,environment:'REC',scriptHash,sheetHash,active:_v2Enabled_(),canWrite:_v2Enabled_() && user.role==='admin',testTransactionsEnabled:p.getProperty('REC_TEST_TRANSACTIONS')==='1'}:action==='rec.reference'?_recReference_():action.indexOf('finance.')===0?_recFinanceChecked_(request.request):action==='rec.testTransaction.list'?_recTestList_():action==='rec.testTransaction.create'?_recTestCreate_(request.request):v2Client(request.request);
+    if(action==='rec.status')context.checkTarget();
+    const response=action==='rec.status'
+      ? {ok:true,environment:'REC',scriptHash,sheetHash,active:_v2Enabled_(),canWrite:_v2Enabled_() && user.role==='admin',testTransactionsEnabled:p.getProperty('REC_TEST_TRANSACTIONS')==='1'}
+      : action==='rec.reference' ? _recReference_(context)
+      : action.indexOf('finance.')===0 ? _recFinanceChecked_(request.request,context)
+      : action==='rec.testTransaction.list' ? _recTestList_(context)
+      : action==='rec.testTransaction.create' ? _recTestCreate_(request.request,context)
+      : _v2Dispatch_(request.request,context);
     const payload=JSON.stringify({nonce:request.nonce,response});return _json_({payload,mac:_recMac_(payload,key)});
   }catch {
     if(verified){const payload=JSON.stringify({nonce:request.nonce,response:{ok:false,error:'REC_REQUEST_FAILED'}});return _json_({payload,mac:_recMac_(payload,key)});}
@@ -215,10 +230,15 @@ const REC_FINANCE_HEADER=['request_id','payload_json','created_at','actor'];
 function _recCompleteCatalog_(categories,activities,strict,maxCategories){
  return RecFinance.catalog([...categories,...RecFinance.headmCategories.filter(c=>!categories.some(row=>row.id===c.id))],activities,strict,maxCategories);
 }
-function _recFinanceState_(create){
+function _recFinanceState_(create,context){
  if(!_recVerifiedActor_)throw Error('FORBIDDEN');
- const book=_v2Book_();let sheet=book.getSheetByName('rec_finance_commits');
- if(!sheet && create){sheet=book.insertSheet('rec_finance_commits');sheet.appendRow(REC_FINANCE_HEADER);}
+ context=context ?? _sheetContext_();
+ let sheet=context.sheet('rec_finance_commits');
+ if(!sheet && create){
+  sheet=context.insertSheet('rec_finance_commits');
+  context.checkTarget();
+  sheet.appendRow(REC_FINANCE_HEADER);
+ }
  if(sheet && (sheet.getLastColumn()!==4 || JSON.stringify(sheet.getRange(1,1,1,4).getValues()[0])!==JSON.stringify(REC_FINANCE_HEADER)))throw Error('INVALID_FINANCE_SCHEMA');
  const rows=sheet?sheet.getDataRange().getValues().slice(1):[];
  let categories=RecFinance.defaults;const transactions=[], customActivities=[];
@@ -235,9 +255,9 @@ function _recFinanceState_(create){
  return {sheet,rows,categories,activityList,transactions,revision:rows.length};
 }
 // Source de migration immuable : jamais la projection V2, même après activation.
-function _recReference_(){return {ok:true,environment:'REC',units:_readLegacyConfigLogements_().map(u=>({num:String(u.num),type:u.type,locataire:u.locataire,loyer:u.loyer}))};}
-function _recFinanceRentals_(state){
- const legacy=()=>_recReference_().units.map(u=>({...u,num:String(u.num).padStart(2,'0'),siteId:'depot',bienId:'legacy-depot-'+String(u.num).padStart(2,'0')}));
+function _recReference_(context){return {ok:true,environment:'REC',units:_readLegacyConfigLogements_(context).map(u=>({num:String(u.num),type:u.type,locataire:u.locataire,loyer:u.loyer}))};}
+function _recFinanceRentals_(state,context){
+ const legacy=()=>_recReference_(context).units.map(u=>({...u,num:String(u.num).padStart(2,'0'),siteId:'depot',bienId:'legacy-depot-'+String(u.num).padStart(2,'0')}));
  if(!state?.logements.length)return legacy();
  const projected=state.baux.flatMap(b=>{
   const l=state.logements.find(l=>l.id===b.logementId);
@@ -253,17 +273,17 @@ function _recFinanceRentals_(state){
 function _recFinanceInput_(input){
  return JSON.stringify(Object.fromEntries(Object.keys(input).sort().map(key=>[key,input[key]])));
 }
-function _recFinanceChecked_(body){
- try{return _recFinance_(body);}
+function _recFinanceChecked_(body,context){
+ try{return _recFinance_(body,context);}
  catch(e){
   const codes=['FORBIDDEN','INVALID_CATALOG','INVALID_FINANCE','INVALID_REFERENCE','INVALID_REQUEST','PREVIEW_CHANGED','STALE_REVISION','IDEMPOTENCY_CONFLICT','DUPLICATE_RENT','COMMIT_TOO_LARGE'];
   return {ok:false,error:codes.includes(e.message)?e.message:'REC_REQUEST_FAILED'};
  }
 }
-function _recV1Transactions_(){
+function _recV1Transactions_(context = _sheetContext_()){
  const occurrences=new Map();
- const localCodes=_readConfigLocaux_().map(row=>row.code.toUpperCase()).filter(Boolean);
- return _getSheet_().getDataRange().getValues().slice(1).flatMap(row=>{
+ const localCodes=_readConfigLocaux_(context).map(row=>row.code.toUpperCase()).filter(Boolean);
+ return _getSheet_(context).getDataRange().getValues().slice(1).flatMap(row=>{
   if(row.every(value=>value==='' || value===null))return [];
   const digest=_recHex_(JSON.stringify(row));
   const occurrence=(occurrences.get(digest) || 0)+1;
@@ -291,21 +311,21 @@ function _recV1Transactions_(){
    direction,operationDate,amount:amount===''?null:Number(amount),category,activity:activity || 'legacy',unit,unitKey,tenant,description:description || person}];
  });
 }
-function _recSiteChangeBlocked_(state,unit){
+function _recSiteChangeBlocked_(state,unit,context){
  const history=state.historique.filter(event=>event.entity==='logements' && event.entityId===unit.id)
   .flatMap(event=>[event.avant,event.apres]).filter(Boolean);
  const identities=[unit,...history].map(row=>({
   key:ReferentielV2.normalizers.numero(row.numero),siteId:ReferentielV2.siteOf(row)
  }));
  const matches=(key,siteId)=>identities.some(i=>i.key===key && (!i.siteId || !siteId || i.siteId===siteId));
- const finance=_recFinanceState_(false);
+ const finance=_recFinanceState_(false,context);
  const historicalRef=finance.transactions.some(t=>{
   if(t.bienId===unit.id)return true;
   const site=t.siteId ?? finance.activityList.find(a=>a.id===t.activity)?.siteId;
   if(t.bienId?.startsWith('legacy-depot-'))return matches(t.bienId.slice('legacy-depot-'.length),'depot');
   return t.unit && !t.bienId && matches(ReferentielV2.normalizers.numero(t.unit),site);
  });
- return historicalRef || _recV1Transactions_().some(t=>t.unitKey && matches(t.unitKey,t.siteId));
+ return historicalRef || _recV1Transactions_(context).some(t=>t.unitKey && matches(t.unitKey,t.siteId));
 }
 // Used only for reconciliation fixtures until a separate activation is authorized.
 function _recConsolidateReal_(v1,v2,approvedPairs){
@@ -331,17 +351,18 @@ function _recConsolidateReal_(v1,v2,approvedPairs){
  }
  return [...left.values(),...[...right.values()].filter(row=>!matchedV2.has(row.id))];
 }
-function _recFinance_(body){
+function _recFinance_(body,context){
  const write=['finance.write','finance.configure'].includes(body.action);
  if(write && (PropertiesService.getScriptProperties().getProperty('REC_FINANCE_ENABLED')!=='1' || !['admin','manager'].includes(_recVerifiedActor_.role)))throw Error('FORBIDDEN');
  if(body.action==='finance.configure' && _recVerifiedActor_.role!=='admin')throw Error('FORBIDDEN');
  const lock=write?LockService.getScriptLock():null;if(lock)lock.waitLock(10000);
  try{
-  const state=_recFinanceState_(false);
-  const ref=_v2Enabled_()?_v2Load_():{state:ReferentielV2.empty(),revision:0};
+  context=context ?? _sheetContext_();
+  const state=_recFinanceState_(false,context);
+  const ref=_v2Enabled_()?_v2Load_(context):{state:ReferentielV2.empty(),revision:0};
   const sites=ref.state.sites;
   if(body.action==='finance.read' && body.source==='v1'){
-   return {ok:true,environment:'REC',source:'v1',sites,activities:[...state.activityList,{id:'legacy',label:'Activité historique non rapprochée'}],transactions:_recV1Transactions_()};
+   return {ok:true,environment:'REC',source:'v1',sites,activities:[...state.activityList,{id:'legacy',label:'Activité historique non rapprochée'}],transactions:_recV1Transactions_(context)};
   }
   if(body.action==='finance.read'){
    const modern=body.multisite===true;
@@ -352,14 +373,14 @@ function _recFinance_(body){
    const fixedSite=state.activityList.find(a=>a.id===t.activity)?.siteId;
    return {...t,id:'v2:'+t.requestId,source:'v2',siteId:t.siteId ?? fixedSite ?? null,
     siteStatus:t.siteId || fixedSite?'known':Object.hasOwn(t,'siteId')?'none':'unknown'};
-  }),rentals:_recFinanceRentals_(ref.state).filter(u=>modern || u.siteId==='depot')};
+  }),rentals:_recFinanceRentals_(ref.state,context).filter(u=>modern || u.siteId==='depot')};
   }
   if(body.action==='finance.configure'){
    const prior=state.rows.find(r=>r[0]===body.requestId);
    if(prior && (body.category || body.activity)){
     const event=JSON.parse(prior[1]);
     if(event.kind!==(body.category?'category':'activity') || event.input!==JSON.stringify(body.category || body.activity))throw Error('IDEMPOTENCY_CONFLICT');
-    return _recFinanceAppend_(body,state,event);
+    return _recFinanceAppend_(body,state,event,context);
    }
    if(body.category && !body.activity && !body.categories){
     const c=body.category, old=state.categories.find(row=>row.id===c.id);
@@ -369,13 +390,13 @@ function _recFinance_(body){
     const labelKey=value=>value.trim().replace(/ +/g,' ').toLocaleLowerCase('fr');
     if(state.categories.some(row=>row.id!==c.id && row.activity===c.activity && labelKey(row.label)===labelKey(next.label)))throw Error('INVALID_CATALOG');
     _recCompleteCatalog_([...state.categories.filter(row=>row.id!==c.id),next],state.activityList,true);
-    return _recFinanceAppend_(body,state,{kind:'category',category:next,input:JSON.stringify(c)});
+    return _recFinanceAppend_(body,state,{kind:'category',category:next,input:JSON.stringify(c)},context);
    }
    if(body.activity && !body.category && !body.categories){
     const a=RecFinance.activity(body.activity,sites,state.activityList.find(a=>a.id===body.activity.id));
     if(state.activityList.some(other=>other.id!==a.id && other.label.toLowerCase()===a.label.toLowerCase()))throw Error('INVALID_CATALOG');
     _recCompleteCatalog_(state.categories,[...state.activityList.filter(other=>other.id!==a.id),a],true);
-    return _recFinanceAppend_(body,state,{kind:'activity',activity:a,input:JSON.stringify(body.activity)});
+    return _recFinanceAppend_(body,state,{kind:'activity',activity:a,input:JSON.stringify(body.activity)},context);
    }
    // The legacy editor can still read and retry, but it cannot replace an upgraded catalogue.
    if(state.rows.some(r=>['category','activity'].includes(JSON.parse(r[1]).kind)) && !prior)throw Error('INVALID_CATALOG');
@@ -383,7 +404,7 @@ function _recFinance_(body){
    if(prior){
     const event=JSON.parse(prior[1]);
     if(event.kind!=='catalog' || (event.input ?? JSON.stringify(event.categories))!==input)throw Error('IDEMPOTENCY_CONFLICT');
-    return _recFinanceAppend_(body,state,event);
+    return _recFinanceAppend_(body,state,event,context);
    }
    const categories=RecFinance.catalog(body.categories,state.activityList)
     .map(c=>({...c,subcategories:[...c.subcategories]}));
@@ -400,7 +421,7 @@ function _recFinance_(body){
      });
     }
    }
-   return _recFinanceAppend_(body,state,{kind:'catalog',categories:_recCompleteCatalog_(categories,state.activityList,true),input});
+   return _recFinanceAppend_(body,state,{kind:'catalog',categories:_recCompleteCatalog_(categories,state.activityList,true),input},context);
   }
   const writing=body.action==='finance.write';
   const existing=writing && state.rows.find(r=>r[0]===body.requestId);
@@ -410,18 +431,18 @@ function _recFinance_(body){
    const prior=JSON.parse(existing[1]);
    if(prior.kind==='transaction' && typeof prior.input==='string'){
     if(prior.input!==input)throw Error('IDEMPOTENCY_CONFLICT');
-    return _recFinanceAppend_(body,state,prior);
+    return _recFinanceAppend_(body,state,prior,context);
    }
    if(prior.kind!=='transaction')throw Error('IDEMPOTENCY_CONFLICT');
    // Compatibilité avec les écritures antérieures à la projection V2 des baux.
-   const transaction=RecFinance.transaction(body.transaction,state.categories,_recReference_().units.map(u=>({...u,siteId:'depot'})),state.activityList,sites,true);
-   return _recFinanceAppend_(body,state,{kind:'transaction',transaction});
+   const transaction=RecFinance.transaction(body.transaction,state.categories,_recReference_(context).units.map(u=>({...u,siteId:'depot'})),state.activityList,sites,true);
+   return _recFinanceAppend_(body,state,{kind:'transaction',transaction},context);
   }
   const draft=body.transaction;
   const category=state.categories.find(c=>c.id===draft?.category);
   const activity=state.activityList.find(a=>a.id===draft?.activity);
   const behavior=category && RecFinance.behavior(category);
-  const units=activity?.rental && behavior?_recFinanceRentals_(ref.state):[];
+  const units=activity?.rental && behavior?_recFinanceRentals_(ref.state,context):[];
   const refund=behavior==='deposit' && draft.direction==='out';
   const eligible=units.filter(u=>!ReferentielV2.unavailable({...u,actif:u.actif!==false}) || refund);
   const allowLegacySiteless=body.multisite===undefined &&
@@ -439,15 +460,17 @@ function _recFinance_(body){
   if(!writing)throw Error('FORBIDDEN');
   if(body.expectedRevision!==state.revision)throw Error('STALE_REVISION');
   if(previewHash!==body.previewHash)throw Error('PREVIEW_CHANGED');
-  return _recFinanceAppend_(body,state,{kind:'transaction',transaction,input});
+  return _recFinanceAppend_(body,state,{kind:'transaction',transaction,input},context);
  }finally{if(lock)lock.releaseLock();}
 }
-function _recFinanceAppend_(body,state,event){
+function _recFinanceAppend_(body,state,event,context){
  if(typeof body.requestId!=='string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/.test(body.requestId))throw Error('INVALID_REQUEST');
  const serialized=JSON.stringify(event);if(serialized.length>40000)throw Error('COMMIT_TOO_LARGE');
  const existing=state.rows.find(r=>r[0]===body.requestId);
  if(existing){if(existing[1]!==serialized)throw Error('IDEMPOTENCY_CONFLICT');return {ok:true,revision:state.revision,replayed:true,testOnly:true};}
  if(body.expectedRevision!==state.revision)throw Error('STALE_REVISION');
- const sheet=state.sheet || _recFinanceState_(true).sheet;sheet.appendRow([body.requestId,serialized,new Date().toISOString(),_recVerifiedActor_.email]);
+ const sheet=state.sheet || _recFinanceState_(true,context).sheet;
+ context.checkTarget();
+ sheet.appendRow([body.requestId,serialized,new Date().toISOString(),_recVerifiedActor_.email]);
  return {ok:true,revision:state.revision+1,replayed:false,testOnly:true};
 }
