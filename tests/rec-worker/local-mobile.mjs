@@ -55,7 +55,7 @@ try{
      r.tables.transactions.splice(1);
      r.tables.transactions.push(['Entrée','2026-11-20',1000,'APP','Historique fictif','APP 01','Fictif','','2026-11','cash','']);
      const legacy=JSON.stringify(r.tables.transactions);
-     let failWrite=true;const attempts=[];
+     let failWrite=true, failReference=false;const attempts=[], businessReads=[];
      const server=createServer({key,cert},async (request,response)=>{
       try{
        const localOrigin='https://127.0.0.1:'+server.address().port;
@@ -72,10 +72,15 @@ try{
         const auth=await worker.mf.dispatchFetch(origin+'/local/api',{...opts,body:JSON.stringify({action:'rec.localStatus'})});
         const identity=await auth.json();
         if(!identity.ok){response.writeHead(auth.status,{'Content-Type':'application/json'});response.end(JSON.stringify(identity));return;}
-        const body=JSON.parse(bytes);let data;
+        const body=JSON.parse(bytes);let data;businessReads.push(body.action);
+        if(body.action==='v2.read' && failReference){failReference=false;return response.end(JSON.stringify({ok:false,error:'REC_REQUEST_FAILED'}));}
         if(body.action==='finance.write'){
          attempts.push(body.requestId);
-         if(failWrite){failWrite=false;data={ok:false,error:'REC_REQUEST_FAILED'};}
+         if(failWrite){
+          failWrite=false;
+          assert.equal(r.api._recFinanceChecked_(body).ok,true);
+          data={ok:false,error:'REC_REQUEST_FAILED'};
+         }
         }
         if(!data){
          if(body.action.startsWith('finance.'))data=r.api._recFinanceChecked_(body);
@@ -120,6 +125,12 @@ try{
       assert.equal(await page.getByRole('button',{name:'Biens et locataires',exact:true}).getAttribute('aria-current'),'page');
       const panels=page.locator('#view article');
       assert.equal(await panels.count(),3);
+      assert.equal(businessReads.filter(a=>a==='rec.reference').length,0);
+      const legacyResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/local/api' && r.request().postDataJSON()?.action==='rec.reference');
+      await page.getByText('Fiches Dépôt avant reprise',{exact:true}).click();
+      await legacyResponse;
+      await page.getByText('Fiches Dépôt avant reprise',{exact:true}).click();
+      assert.equal(businessReads.filter(a=>a==='rec.reference').length,1);
       assert.equal(await panels.nth(0).locator('tbody tr').count(),2);
       assert.deepEqual(await panels.nth(1).locator('th').allTextContents(),['Site','Bien','Type','Action']);
       await field('site').selectOption('headm');
@@ -131,6 +142,15 @@ try{
       await page.locator('dialog').waitFor({state:'detached'});
       assert.equal(await fits(),true);
       await shot('gestion-locative');
+      failReference=true;
+      await page.getByRole('button',{name:'Modifier la location de Camille Fictif',exact:true}).click();
+      await click('Loyer');
+      await page.getByLabel('Nouveau loyer (DA)').fill('18100');
+      await click('Enregistrer');
+      await page.locator('dialog').waitFor({state:'detached'});
+      await page.getByText('Modification enregistrée. L’actualisation des données a échoué.',{exact:false}).waitFor();
+      await page.getByRole('button',{name:'Actualiser',exact:true}).filter({visible:true}).first().click();
+      await page.getByText(/18.100 DA/).waitFor();
       await click('Historique locataires');
       await field('query').fill('Camille');
       assert.equal(await page.locator('#view tbody tr').count(),2);
@@ -164,16 +184,17 @@ try{
       assert.equal(await field('siteId').inputValue(),'headm');
       assert.equal(await field('siteId').isDisabled(),true);
       await field('category').selectOption('headm-loyer');
-      await field('operationDate').fill('2026-11-20');
+      const today=new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Paris'});
+      await field('operationDate').fill(today);
       await field('bienId').selectOption(state.logements[1].id);
-      await field('period').fill('2026-11');
+      await field('period').fill(today.slice(0,7));
       for(const name of ['operationDate','period']){
        assert.equal(await field(name).evaluate(input=>{
         const bounds=input.getBoundingClientRect(), parent=input.parentElement.getBoundingClientRect(), form=input.form.getBoundingClientRect();
         return bounds.left>=Math.max(parent.left,form.left)-1 && bounds.right<=Math.min(parent.right,form.right)+1;
        }),true,`Le champ ${name} tient dans son formulaire à ${width} px`);
       }
-      assert.equal(await field('amount').inputValue(),'18000');
+      assert.equal(await field('amount').inputValue(),'18100');
       await click('Prévisualiser');
       await page.getByRole('heading',{name:'Prévisualisation — TEST REC'}).waitFor();
       await shot('saisie');
@@ -181,14 +202,19 @@ try{
       const confirm=page.getByRole('button',{name:'Confirmer l’enregistrement de TEST',exact:true});
       await confirm.evaluate(button=>{button.click();button.click();});
       await page.getByText('La requête REC a échoué.',{exact:false}).waitFor();
-      assert.equal(r.api._recFinanceState_(false).transactions.length,0);
+      assert.equal(r.api._recFinanceState_(false).transactions.length,1);
       await confirm.click();
       await page.getByText('Opération de test enregistrée.').waitFor();
       assert.equal(attempts.length,2);assert.equal(attempts[0],attempts[1]);
+      assert.equal(r.api._recFinanceState_(false).transactions.length,1);
       await field('filterSite').selectOption('headm');
-      await page.getByText(/Entrées : 18.000 DA/).waitFor();
+      await page.getByText(/Entrées : 18.100 DA/).waitFor();
       await field('source').selectOption('v1');
       await page.getByText(/Entrées : 1.?000 DA/).waitFor();
+      const beforeCachedReturn=businessReads.length;
+      await field('source').selectOption('v2');
+      await page.getByText(/Entrées : 18.100 DA/).waitFor();
+      assert.equal(businessReads.length,beforeCachedReturn);
       assert.equal(JSON.stringify(r.tables.transactions),legacy);
       assert.equal(await fits(),true);
       assert.deepEqual(errors,[]);
