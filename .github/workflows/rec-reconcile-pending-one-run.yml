@@ -1,4 +1,4 @@
-name: REC — clôturer le reçu publié version 4
+name: REC — clôturer le reçu publié version 6
 
 on:
   workflow_dispatch:
@@ -6,16 +6,16 @@ on:
       deployment_sha256:
         type: string
         required: true
-        description: Empreinte complète du déploiement issue du diagnostic #51
+        description: Empreinte complète du déploiement issue du diagnostic du run 47351903544
       operation_sha256:
         type: string
         required: true
-        description: Empreinte complète du reçu issue du diagnostic #51
+        description: Empreinte complète du reçu issue du diagnostic du run 47351903544
       audit_confirmed:
         type: boolean
         default: false
         required: true
-        description: J'autorise uniquement la clôture du reçu REC déjà publié en version 4, aucune publication ni migration
+        description: J'autorise uniquement la clôture du reçu REC déjà publié en version 6, aucune publication ni migration
 
 permissions:
   contents: read
