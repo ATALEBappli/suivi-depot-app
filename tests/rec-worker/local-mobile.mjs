@@ -55,7 +55,7 @@ try{
      r.tables.transactions.splice(1);
      r.tables.transactions.push(['Entrée','2026-11-20',1000,'APP','Historique fictif','APP 01','Fictif','','2026-11','cash','']);
      const legacy=JSON.stringify(r.tables.transactions);
-     let failWrite=true, failReference=false, holdV1;const attempts=[], businessReads=[];
+     let failWrite=true, failReference=false, holdV1, notifyV1;const attempts=[], businessReads=[];
      const server=createServer({key,cert},async (request,response)=>{
       try{
        const localOrigin='https://127.0.0.1:'+server.address().port;
@@ -83,7 +83,7 @@ try{
          }
         }
         if(!data){
-         if(body.action==='finance.read' && body.source==='v1' && holdV1)await holdV1;
+         if(body.action==='finance.read' && body.source==='v1' && holdV1){notifyV1();await holdV1;}
          if(body.action.startsWith('finance.'))data=r.api._recFinanceChecked_(body);
          else if(body.action==='rec.reference')data=r.api._recReference_();
          else data=r.api.v2Client(body);
@@ -213,7 +213,7 @@ try{
       let releaseV1;
       holdV1=new Promise(resolve=>{releaseV1=resolve;});
       const delayedRequest=request=>new URL(request.url()).pathname==='/local/api' && request.postDataJSON()?.source==='v1';
-      const v1Started=page.waitForRequest(delayedRequest);
+      const v1Started=new Promise(resolve=>{notifyV1=resolve;});
       const v1Finished=page.waitForResponse(response=>delayedRequest(response.request()));
       try{
        await field('source').selectOption('v1');
@@ -223,7 +223,7 @@ try{
        await page.getByText(/Entrées : 18.100 DA/).waitFor();
        assert.equal(businessReads.length,beforeCachedReturn);
       }finally{releaseV1();}
-      await v1Finished;
+      await (await v1Finished).finished();
       await page.getByText(/Entrées : 18.100 DA/).waitFor();
       await field('source').selectOption('v1');
       await page.getByText(/Entrées : 1.?000 DA/).waitFor();
