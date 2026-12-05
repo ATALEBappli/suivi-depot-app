@@ -7,26 +7,46 @@ const SCHEMAS = {
   config_locaux: ['code','nom','locataire','loyer'],
   config_hedam: ['code','nom']
 };
-function _checkedSheets_() {
+function _checkedSheetTarget_(expected) {
   const p = PropertiesService.getScriptProperties();
   const id = p.getProperty('SPREADSHEET_ID');
   const allowed = p.getProperty('REC_SPREADSHEET_ID');
   if(typeof _recVerifiedActor_!=='undefined' && _recVerifiedActor_ && id!==_recVerifiedActor_.targetId)throw new Error('INVALID_ENVIRONMENT');
   if (p.getProperty('APP_ENV') !== 'REC' || !id || id.trim() !== id || id !== allowed) throw new Error('INVALID_ENVIRONMENT');
+  if (expected !== undefined && id !== expected) throw new Error('INVALID_ENVIRONMENT');
+  return id;
+}
+function _sheetContext_() {
+  const id = _checkedSheetTarget_();
   const ss = SpreadsheetApp.openById(id);
-  if (!ss || ss.getId() !== allowed) throw new Error('INVALID_ENVIRONMENT');
-  const sheets = {};
+  if (!ss || ss.getId() !== id) throw new Error('INVALID_ENVIRONMENT');
+  const sheets = new Map();
+  const checkTarget = () => _checkedSheetTarget_(id);
+  const sheet = name => {
+    checkTarget();
+    if (!sheets.has(name)) sheets.set(name, ss.getSheetByName(name));
+    return sheets.get(name);
+  };
   Object.keys(SCHEMAS).forEach(name => {
     const sh = ss.getSheetByName(name);
     const fields = SCHEMAS[name];
     if (!sh || sh.getLastRow() < 1 || sh.getLastColumn() !== fields.length) throw new Error('INVALID_SCHEMA');
     const header = sh.getRange(1,1,1,fields.length).getValues()[0];
     if (!header || header.length !== fields.length || fields.some((f,i) => header[i] !== f)) throw new Error('INVALID_SCHEMA');
-    sheets[name] = sh;
+    sheets.set(name, sh);
   });
-  return sheets;
+  return {
+    checkTarget,
+    sheet,
+    insertSheet(name) {
+      checkTarget();
+      const sh = ss.insertSheet(name);
+      sheets.set(name, sh);
+      return sh;
+    }
+  };
 }
-function _getSheet_() { return _checkedSheets_().transactions; }
+function _getSheet_(context = _sheetContext_()) { return context.sheet('transactions'); }
 function _object_(value, fields) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !fields.includes(k))) throw new Error('INVALID_INPUT');
 }
@@ -65,12 +85,15 @@ function _replaceConfig_(name, rows) {
   });
   const identifiers = data.map(row => row[0]);
   if (new Set(identifiers).size !== identifiers.length) throw new Error('INVALID_INPUT');
-  const sh = _checkedSheets_()[name];
+  const context = _sheetContext_();
+  const sh = context.sheet(name);
   // Une seule écriture rectangulaire, incluant les anciennes lignes à vider.
   const count = Math.max(sh.getLastRow()-1, data.length);
   if (count) {
     while (data.length < count) data.push(fields.map(() => ''));
-    sh.getRange(2,1,count,fields.length).setValues(data);
+    const range = sh.getRange(2,1,count,fields.length);
+    context.checkTarget();
+    range.setValues(data);
   }
 }
 /** Construit un TextOutput JSON (ou JSONP si callback fourni) */
@@ -107,7 +130,9 @@ function doPost(e) {
       try { return _json_(_v2Write_(body)); } catch(err) { return _json_(_v2Error_(err)); }
     }
     const row = _transactionRow_(body);
-    const sh = _getSheet_();
+    const context = _sheetContext_();
+    const sh = _getSheet_(context);
+    context.checkTarget();
     sh.appendRow(row);
     return _json_({ ok: true });
   } catch (err) {
@@ -115,21 +140,22 @@ function doPost(e) {
   }
 }
 /*************** CONFIG PERSISTANTE – LOGEMENTS ***************/
-function _getCfgLogementsSheet_() { return _checkedSheets_()['config_logements']; }
-function _readConfigLogements_() {
+function _readConfigLogements_(context = _sheetContext_()) {
   if (typeof _v2Enabled_ === 'function' && _v2Enabled_()) {
-    const state = _v2Load_().state;
+    const state = _v2Load_(context).state;
     // Avant la migration, V2 est vide : garder la lecture de l'ancien référentiel.
     if (state.logements.length) return ReferentielV2.legacy(state, _v2Today_());
   }
-  return _readLegacyConfigLogements_();
+  return _readLegacyConfigLogements_(context);
 }
-function _readLegacyConfigLogements_() {
-  const sh = _getCfgLogementsSheet_();
+function _readLegacyConfigLogements_(context = _sheetContext_()) {
+  const sh = context.sheet('config_logements');
+  if (context.legacyLogements !== undefined) return context.legacyLogements;
   const values = sh.getDataRange().getValues();
   const header = values.shift() || [];
   const idx = Object.fromEntries(header.map((h,i)=>[h,i]));
-  return values
+  // La reprise et les locations de repli lisent la même source historique.
+  context.legacyLogements = values
     .filter(r => r.join('').trim() !== '')
     .map(r => ({
       num:        String(r[idx.num] || ''),
@@ -137,15 +163,15 @@ function _readLegacyConfigLogements_() {
       locataire:  String(r[idx.locataire] || ''),
       loyer:      Number(r[idx.loyer] || 0)
     }));
+  return context.legacyLogements;
 }
 function _writeConfigLogements_(rows) {
   if (typeof _v2Enabled_ === 'function' && _v2Enabled_()) throw new Error('V2_LEGACY_WRITE_BLOCKED');
   _replaceConfig_('config_logements', rows);
 }
 /*************** CONFIG PERSISTANTE – LOCAUX ***************/
-function _getCfgLocauxSheet_() { return _checkedSheets_()['config_locaux']; }
-function _readConfigLocaux_() {
-  const sh = _getCfgLocauxSheet_();
+function _readConfigLocaux_(context = _sheetContext_()) {
+  const sh = context.sheet('config_locaux');
   const values = sh.getDataRange().getValues();
   const header = values.shift() || [];
   const idx = Object.fromEntries(header.map((h,i)=>[h,i]));
@@ -160,9 +186,8 @@ function _readConfigLocaux_() {
 }
 function _writeConfigLocaux_(rows) { _replaceConfig_('config_locaux', rows); }
 /*************** CONFIG PERSISTANTE – HEDAM ***************/
-function _getCfgHedamSheet_() { return _checkedSheets_()['config_hedam']; }
-function _readConfigHedam_() {
-  const sh = _getCfgHedamSheet_();
+function _readConfigHedam_(context = _sheetContext_()) {
+  const sh = context.sheet('config_hedam');
   const values = sh.getDataRange().getValues();
   const header = values.shift() || [];
   const idx = Object.fromEntries(header.map((h,i)=>[h,i]));
@@ -184,7 +209,7 @@ function doGet(e) {
   const action = (e && e.parameter && e.parameter.action) || '';
   if (action.startsWith('v2.')) {
     try {
-      if (action === 'v2.ui') { _v2Actor_(); _v2Book_(); return HtmlService.createHtmlOutputFromFile('ParametrageV2').setTitle('Paramétrage V2 — REC'); }
+      if (action === 'v2.ui') { _v2Actor_(); _sheetContext_(); return HtmlService.createHtmlOutputFromFile('ParametrageV2').setTitle('Paramétrage V2 — REC'); }
       if (action === 'v2.read') return _json_(_v2Read_(), cb);
       if (action === 'v2.simulate') return _json_(_v2Simulate_(JSON.parse(e.parameter.rows)), cb);
       return _json_({ok:false,error:'POST_REQUIRED'}, cb);
@@ -204,10 +229,11 @@ function doGet(e) {
         return _json_({ ok:false, error:'DEBUG_DISABLED' }, cb);
       }
       if (e.parameter.what === 'all') {
+        const context = _sheetContext_();
         const config = {
-          logements: _readConfigLogements_(),
-          locaux: _readConfigLocaux_(),
-          hedam: _readConfigHedam_()
+          logements: _readConfigLogements_(context),
+          locaux: _readConfigLocaux_(context),
+          hedam: _readConfigHedam_(context)
         };
         return _json_({ ok:true, config, referentielV2: typeof _v2Enabled_ === 'function' && _v2Enabled_() }, cb);
       }
@@ -238,7 +264,10 @@ function doGet(e) {
   if (action === 'add') {
     try {
       const row = _transactionRow_(e.parameter);
-      _getSheet_().appendRow(row);
+      const context = _sheetContext_();
+      const sh = _getSheet_(context);
+      context.checkTarget();
+      sh.appendRow(row);
       return _json_({ ok:true }, cb);
     } catch (_) { return _json_({ ok:false, error:'REQUEST_FAILED' }, cb); }
   }
