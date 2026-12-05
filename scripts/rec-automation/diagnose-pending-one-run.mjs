@@ -2,15 +2,15 @@
 import {pathToFileURL} from 'node:url';
 import {Google,PrivateDrive} from './google.mjs';
 import {inspect} from './core.mjs';
-import {inspectPendingDeploy,RECOVERY_ONE_RUN} from './inspect-pending-deploy.mjs';
+import {inspectPendingDeploy,RECOVERY_V6} from './inspect-pending-deploy.mjs';
 import {readOnlyFetcher} from './diagnose-version.mjs';
 import {Refusal,policyFromEnv,requireThat} from './validation.mjs';
 
-export async function diagnosePendingOneRun({api,store,policy}) {
+export async function diagnosePendingOneRun({api,store,policy,expected=RECOVERY_V6}) {
   requireThat(policy.gatewayTransport===true,'SIGNED_TRANSPORT_REQUIRED');
   const state=await inspect({api,policy});
   const pending=await store.pending();
-  return inspectPendingDeploy({api,store,policy,state,pending,expected:RECOVERY_ONE_RUN});
+  return inspectPendingDeploy({api,store,policy,state,pending,expected});
 }
 
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {

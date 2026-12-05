@@ -20,6 +20,13 @@ export const RECOVERY_ONE_RUN=Object.freeze({
   backupTag:'0e71f760-7814-456f-8a7c-c16ac696f265',
   backupHash:'0b63e4dd91b8986e3f044a8dd6cbbbd8b796f290a1fba74aca1e0063c38eb29f'
 });
+// Cible du run 47351903544. Le point de sauvegarde provient de l’inspection 47352234616.
+export const RECOVERY_V6=Object.freeze({
+  tag:'gha-47351903544-deploy',sourceSha:'5c9ed7409102ac1af8237317d7b65f3a6ef2a27d',version:6,
+  hash:'f079bfbd3e930388fccbfeead31c55fff9a1f7d31060c8cab4fde7f4b9656d37',
+  backupTag:'07d26183-6e43-4868-9184-6b614f525ba2',
+  backupHash:'9508d600c87d80686bc04785713059bc1e1289c1efec152e3e71ff6d2e67d87a'
+});
 function sameEntrypoint(before,after,expected,policy) {
   if(canonical(before)===canonical(after))return true;
   if(expected.tag!==RECOVERY_V3.tag || !policy.gatewayTransport || before?.length!==1 || after?.length!==1)return false;
@@ -75,6 +82,8 @@ export async function inspectPendingDeploy({api,store,policy,state,pending,expec
   let classification='unexpected_state';
   if(published===created && publishedHash===expected.hash && d.deploymentConfig.description==='REC '+expected.sourceSha+' '+expected.tag)classification='new_version_published';
   else if(published===before[0].version)classification='previous_version_still_published';
+  if(expected.version!==undefined)requireThat(classification==='new_version_published' &&
+    published===expected.version && created===expected.version,'PUBLISHED_VERSION_NOT_VERIFIED');
   const reread=await store.read('operation',expected.tag);
   requireThat(reread && reread.id===record.id && digest(reread.value)===digest(p),'OPERATION_CHANGED');
   requireThat(contentHash(await api.getContent())===expected.hash &&
