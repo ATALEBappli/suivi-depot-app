@@ -1,28 +1,39 @@
-// Lecture seule : ne publie ni version, ne réconcilie ni reçu, ne migre aucune donnée.
 import {pathToFileURL} from 'node:url';
 import {Google,PrivateDrive} from './google.mjs';
-import {inspect} from './core.mjs';
-import {inspectPendingDeploy,RECOVERY_V6} from './inspect-pending-deploy.mjs';
 import {readOnlyFetcher} from './diagnose-version.mjs';
-import {Refusal,policyFromEnv,requireThat} from './validation.mjs';
+import {checkedReference,originalReceipt,publicationReference,verifyPublication} from './publication-proof.mjs';
+import {Refusal,isSha,policyFromEnv,requireThat} from './validation.mjs';
 
-export async function diagnosePendingOneRun({api,store,policy,expected=RECOVERY_V6}) {
-  requireThat(policy.gatewayTransport===true,'SIGNED_TRANSPORT_REQUIRED');
-  const state=await inspect({api,policy});
-  const pending=await store.pending();
-  return inspectPendingDeploy({api,store,policy,state,pending,expected});
+export async function diagnosePendingOneRun({api,store,policy,expected}) {
+  checkedReference(expected);
+  const current=await store.read('operation',expected.tag);
+  requireThat(current,'MISSING_OPERATION');
+  const original=await originalReceipt(store,policy,current);
+  const {proof}=await verifyPublication({api,store,policy,expected,current,original});
+  return {...proof,readOnly:true};
 }
 
-if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
-  (async()=>{
-    requireThat(process.env.REC_AUTOMATION_ENABLED==='true','AUTOMATION_DISABLED');
-    const policy=policyFromEnv(process.env);
-    const api=new Google({policy,fetcher:readOnlyFetcher(),mask:()=>{}});
-    await api.authenticate(JSON.parse(process.env.REC_GOOGLE_OAUTH || '{}'));
-    const result=await diagnosePendingOneRun({api,store:new PrivateDrive(api),policy});
-    console.log(JSON.stringify(result,null,2));
-  })().catch(error=>{
+export function recoveryInputs(env) {
+  requireThat(isSha(env.REC_APPROVED_AUTOMATION_SHA) && env.REC_APPROVED_AUTOMATION_SHA===env.REC_WORKFLOW_SHA,
+    'WORKFLOW_SHA_MISMATCH');
+  return publicationReference(env);
+}
+
+export const mask=value=>process.stdout.write('::add-mask::'+String(value).replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A')+'\n');
+
+async function main(env) {
+  requireThat(env.REC_AUTOMATION_ENABLED==='true','AUTOMATION_DISABLED');
+  const expected=recoveryInputs(env);
+  if(process.argv[2]==='validate')return;
+  const policy=policyFromEnv(env);
+  const api=new Google({policy,fetcher:readOnlyFetcher(),mask});
+  await api.authenticate(JSON.parse(env.REC_GOOGLE_OAUTH || '{}'));
+  const result=await diagnosePendingOneRun({api,store:new PrivateDrive(api),policy,expected});
+  console.log(JSON.stringify(result,null,2));
+}
+
+if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href)
+  main(process.env).catch(error=>{
     console.error('REC_DIAGNOSTIC_STOP '+(error instanceof Refusal?error.code:'DIAGNOSTIC_FAILED'));
     process.exitCode=1;
   });
-}

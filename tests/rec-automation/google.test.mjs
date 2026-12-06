@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Google,PrivateDrive,SCOPES} from '../../scripts/rec-automation/google.mjs';
-import {digest,Refusal} from '../../scripts/rec-automation/validation.mjs';
-import {policy,REC,metadata,clone} from './helpers.mjs';
+import {checkDeployment,digest,Refusal} from '../../scripts/rec-automation/validation.mjs';
+import {policy,REC,metadata,clone,deployment} from './helpers.mjs';
 const credentials={client_id:'client-fictif',client_secret:'secret-fictif',refresh_token:'refresh-fictif'};
 const response=(value,ok=true)=>({ok,json:async()=>clone(value)});
 const token={access_token:'access-fictif',token_type:'Bearer',expires_in:3600,scope:SCOPES.join(' ')};
@@ -172,4 +172,43 @@ test('transport HTTP signé : opt-in et déploiement existant obligatoires ; per
  assert.throws(()=>privateManifest(m),/UNSAFE_MANIFEST/);privateManifest(m,{gatewayTransport:true});
  assert.throws(()=>privateManifest({...m,executionApi:{}},{gatewayTransport:true}),/UNSAFE_MANIFEST/);
  assert.throws(()=>policyFromEnv({REC_SCRIPT_ID:fixedPolicy.scriptId,REC_SHEET_ID:fixedPolicy.sheetId,REC_OWNER_EMAIL:fixedPolicy.ownerEmail,REC_GOOGLE_EMAIL:fixedPolicy.email,REC_GATEWAY_TRANSPORT:'true'},fixedPolicy.pins),/GATEWAY_REQUIRES_EXISTING_DEPLOYMENT/);
+});
+
+test('GET ciblé : même projet et identifiant épinglé, pas de fallback',async()=>{
+  const deploymentId='DEPLOY_REC_FICTIF_1234567890';
+  const d=deployment(9,deploymentId);
+  delete d.deploymentConfig.scriptId;
+  const calls=[];
+  const pinned={...policy,deploymentId};
+  let reply=d;
+  const api=new Google({policy:pinned,fetcher:async(url,options)=>{
+    if(url.endsWith('/token'))return response(token);
+    calls.push({url,options});
+    return response(reply);
+  }});
+  await api.authenticate(credentials);
+  const {signal}=new AbortController();
+  const actual=await api.getDeployment(signal);
+  checkDeployment(actual,pinned,9);
+  assert.equal(calls[0].url,api.projectUrl()+'/deployments/'+deploymentId);
+  assert.equal(calls[0].options.signal,signal);
+  assert.equal(calls[0].options.method,'GET');
+  reply={...d,deploymentId:'DEPLOY_OTHER_FICTIF_1234567'};
+  await refuses(()=>api.getDeployment(signal),'UNEXPECTED_DEPLOYMENT_ID');
+  assert.equal(calls.length,2);
+});
+
+test('transport : HTTP transitoire, refus d’autorisation et JSON invalide sont distincts',async()=>{
+  let status=503;
+  const pinned={...policy,deploymentId:'DEPLOY_REC_FICTIF_1234567890'};
+  const api=new Google({policy:pinned,fetcher:async url=>url.endsWith('/token')?response(token):
+    new Response('fictif',{status})});
+  await api.authenticate(credentials);
+  await refuses(()=>api.getDeployment(),'GOOGLE_READ_TRANSIENT');
+  await refuses(()=>api.updateDeployment(pinned.deploymentId,8,'REC fictif'),'GOOGLE_WRITE_UNCERTAIN');
+  status=403;
+  await refuses(()=>api.getDeployment(),'GOOGLE_READ_FAILED');
+  await refuses(()=>api.updateDeployment(pinned.deploymentId,8,'REC fictif'),'GOOGLE_WRITE_FAILED');
+  status=200;
+  await refuses(()=>api.getDeployment(),'INVALID_GOOGLE_RESPONSE');
 });

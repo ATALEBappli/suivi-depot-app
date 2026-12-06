@@ -1,21 +1,50 @@
-name: REC — clôturer le reçu publié version 6
+name: REC — réconciliation du reçu de publication
 
 on:
   workflow_dispatch:
     inputs:
+      automation_sha:
+        type: string
+        required: true
+        description: SHA complet approuvé du workflow sur main
+      operation_reference:
+        type: string
+        required: true
+        description: Référence opaque du reçu de publication
+      source_sha:
+        type: string
+        required: true
+        description: SHA complet source associé au reçu
+      candidate_sha256:
+        type: string
+        required: true
+        description: Empreinte de contenu approuvée du candidat
+      previous_sha256:
+        type: string
+        required: true
+        description: Empreinte approuvée du contenu immuable de la version précédente
+      with_preparation:
+        type: boolean
+        required: true
+        description: Un reçu distinct de préparation du HEAD est attendu
+        default: true
       deployment_sha256:
         type: string
         required: true
-        description: Empreinte complète du déploiement issue du diagnostic du run 47351903544
+        description: Empreinte du déploiement affichée par le diagnostic
       operation_sha256:
         type: string
         required: true
-        description: Empreinte complète du reçu issue du diagnostic du run 47351903544
+        description: Empreinte du reçu original affichée par le diagnostic
+      proof_sha256:
+        type: string
+        required: true
+        description: Empreinte des preuves affichée par le diagnostic
       audit_confirmed:
         type: boolean
-        default: false
         required: true
-        description: J'autorise uniquement la clôture du reçu REC déjà publié en version 6, aucune publication ni migration
+        description: J’autorise la clôture du reçu exact sur la base de ces preuves
+        default: false
 
 permissions:
   contents: read
@@ -36,6 +65,22 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
+      - name: Valider les références approuvées hors réseau
+        env:
+          REC_APPROVED_AUTOMATION_SHA: ${{ inputs.automation_sha }}
+          REC_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          REC_OPERATION_REFERENCE: ${{ inputs.operation_reference }}
+          REC_APPROVED_SOURCE_SHA: ${{ inputs.source_sha }}
+          REC_APPROVED_CANDIDATE_HASH: ${{ inputs.candidate_sha256 }}
+          REC_APPROVED_PREVIOUS_HASH: ${{ inputs.previous_sha256 }}
+          REC_EXPECT_INSTALLATION: ${{ inputs.with_preparation }}
+          REC_EXPECTED_DEPLOYMENT_HASH: ${{ inputs.deployment_sha256 }}
+          REC_EXPECTED_OPERATION_HASH: ${{ inputs.operation_sha256 }}
+          REC_EXPECTED_PROOF_HASH: ${{ inputs.proof_sha256 }}
+          REC_AUTOMATION_ENABLED: ${{ vars.REC_AUTOMATION_ENABLED }}
+          REC_MUTATIONS_ENABLED: ${{ vars.REC_MUTATIONS_ENABLED }}
+          REC_RECONCILE_CONFIRMED: ${{ inputs.audit_confirmed }}
+        run: node scripts/rec-automation/reconcile-pending-one-run.mjs validate
       - name: Exécuter les tests de sécurité hors réseau
         run: node --test tests/rec-automation/*.test.mjs
   reconcile:
@@ -51,14 +96,22 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
-      - name: Archiver le reçu original et clôturer la seule opération validée
+      - name: Préserver le reçu original et clôturer la seule opération validée
         env:
+          REC_APPROVED_AUTOMATION_SHA: ${{ inputs.automation_sha }}
+          REC_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          REC_OPERATION_REFERENCE: ${{ inputs.operation_reference }}
+          REC_APPROVED_SOURCE_SHA: ${{ inputs.source_sha }}
+          REC_APPROVED_CANDIDATE_HASH: ${{ inputs.candidate_sha256 }}
+          REC_APPROVED_PREVIOUS_HASH: ${{ inputs.previous_sha256 }}
+          REC_EXPECT_INSTALLATION: ${{ inputs.with_preparation }}
+          REC_EXPECTED_DEPLOYMENT_HASH: ${{ inputs.deployment_sha256 }}
+          REC_EXPECTED_OPERATION_HASH: ${{ inputs.operation_sha256 }}
+          REC_EXPECTED_PROOF_HASH: ${{ inputs.proof_sha256 }}
           REC_AUTOMATION_ENABLED: ${{ vars.REC_AUTOMATION_ENABLED }}
           REC_MUTATIONS_ENABLED: ${{ vars.REC_MUTATIONS_ENABLED }}
           REC_RECONCILE_CONFIRMED: ${{ inputs.audit_confirmed }}
           REC_GATEWAY_TRANSPORT: 'true'
-          REC_EXPECTED_DEPLOYMENT_HASH: ${{ inputs.deployment_sha256 }}
-          REC_EXPECTED_OPERATION_HASH: ${{ inputs.operation_sha256 }}
           REC_SCRIPT_ID: ${{ secrets.REC_SCRIPT_ID }}
           REC_SHEET_ID: ${{ secrets.REC_SHEET_ID }}
           REC_GOOGLE_EMAIL: ${{ secrets.REC_GOOGLE_EMAIL }}

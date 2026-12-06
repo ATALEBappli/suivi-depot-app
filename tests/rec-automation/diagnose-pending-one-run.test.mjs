@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {diagnosePendingOneRun} from '../../scripts/rec-automation/diagnose-pending-one-run.mjs';
-import {RECOVERY_ONE_RUN,RECOVERY_V6} from '../../scripts/rec-automation/inspect-pending-deploy.mjs';
+import {inspectPendingDeploy,RECOVERY_ONE_RUN,RECOVERY_V6} from '../../scripts/rec-automation/inspect-pending-deploy.mjs';
+import {inspect} from '../../scripts/rec-automation/core.mjs';
 import {readOnlyFetcher} from '../../scripts/rec-automation/diagnose-version.mjs';
 import {digest,deploymentState} from '../../scripts/rec-automation/validation.mjs';
 import {setup,policy,candidate,deployment,clone} from './helpers.mjs';
+
+async function inspectLegacy(f) {
+  const state=await inspect(f);
+  return inspectPendingDeploy({...f,state,pending:await f.store.pending()});
+}
 
 function fixture({published=6,created=6,profile=RECOVERY_V6}={}) {
   const current=candidate('function nouvelleVersion(){}');
@@ -39,9 +44,9 @@ test('cible épinglée au reçu du run unique #50',()=>{
   assert.equal(RECOVERY_ONE_RUN.backupTag,'0e71f760-7814-456f-8a7c-c16ac696f265');
 });
 test('diagnostic fail-closed si preuves fictives différentes, aucune mutation',async()=>{
-  const {t,policy:p}=await fixture();
-  await assert.rejects(()=>diagnosePendingOneRun({api:t.api,store:t.store,policy:p}),/PENDING_PROOF_MISMATCH|HEAD_CHANGED/);
-  assert.deepEqual(t.writes,[]);
+  const f=fixture();
+  await assert.rejects(()=>inspectLegacy({...f,expected:RECOVERY_V6}),/PENDING_PROOF_MISMATCH|HEAD_CHANGED/);
+  assert.deepEqual(f.t.writes,[]);
 });
 test('aucune mutation possible depuis le transport diagnostic',async()=>{
   const fetcher=readOnlyFetcher(async()=>({ok:true}));
@@ -66,7 +71,7 @@ test('profil v6 épinglé à l’incident et à la sauvegarde attestée',()=>{
 });
 
 test('version 6 conforme : preuves expurgées et diagnostic sans écriture',async()=>{
-  const f=fixture(),proof=await diagnosePendingOneRun(f);
+  const f=fixture(),proof=await inspectLegacy(f);
   assert.equal(proof.classification,'new_version_published');
   assert.equal(proof.publishedVersion,6);
   assert.equal(proof.createdVersion,6);
@@ -102,7 +107,7 @@ const v6Refusals=[
 ];
 for(const [label,build,error] of v6Refusals)test('v6 refuse '+label,async()=>{
   const f=build();
-  await assert.rejects(()=>diagnosePendingOneRun(f),error);
+  await assert.rejects(()=>inspectLegacy(f),error);
   assert.deepEqual(f.t.writes,[]);
   assert.equal(f.t.calls.some(c=>['createRecord','updateRecord'].includes(c.name)),false);
 });
