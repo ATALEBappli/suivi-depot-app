@@ -29,11 +29,12 @@ export function setup({head=candidate('function doGet(){ return 0; }'),deploymen
     async project(){mark('project');return {scriptId:SCRIPT,title:TARGET.title};},
     async fileMetadata(id){mark('fileMetadata',id);return metadata(id===SCRIPT?'application/vnd.google-apps.script':'application/vnd.google-apps.spreadsheet');},
     async getContent(v){mark('getContent',v);return {scriptId:SCRIPT,...clone(v?versions.get(v):content)};},
+    async getDeployment(){mark('getDeployment');return clone(ds.find(d=>d.deploymentConfig?.versionNumber));},
     async deployments(){mark('deployments');return clone(ds);},
     async updateContent(c){mark('updateContent',c);content=clone(c);writes.push('content');hooks.afterContent?.();return {scriptId:SCRIPT,...clone(content)};},
-    async createVersion(description){mark('createVersion',description);const n=++version;versions.set(n,clone(content));writes.push('version');hooks.afterVersion?.();return {scriptId:SCRIPT,versionNumber:n};},
+    async createVersion(description){mark('createVersion',description);const n=++version;versions.set(n,clone(content));writes.push('version');hooks.afterVersion?.();return {scriptId:SCRIPT,versionNumber:n,description};},
     async createDeployment(v){mark('createDeployment',v);const d=deployment(v);ds.push(d);writes.push('deployment');hooks.afterDeployment?.();return clone(d);},
-    async updateDeployment(id,v){mark('updateDeployment',{id,v});const d=deployment(v,id);ds=ds.filter(x=>x.deploymentId!==id);ds.push(d);writes.push('deployment');hooks.afterDeployment?.();return clone(d);}
+    async updateDeployment(id,v,description){mark('updateDeployment',{id,v});const d=deployment(v,id);d.deploymentConfig.description=description;ds=ds.filter(x=>x.deploymentId!==id);ds.push(d);writes.push('deployment');hooks.afterDeployment?.();return clone(d);}
   };
   let seq=0;
   const store={

@@ -1,7 +1,33 @@
-name: REC — diagnostic lecture seule du run 47351903544
+name: REC — diagnostic en lecture seule du reçu de publication
 
 on:
   workflow_dispatch:
+    inputs:
+      automation_sha:
+        type: string
+        required: true
+        description: SHA complet approuvé du workflow sur main
+      operation_reference:
+        type: string
+        required: true
+        description: Référence opaque du reçu de publication
+      source_sha:
+        type: string
+        required: true
+        description: SHA complet source associé au reçu
+      candidate_sha256:
+        type: string
+        required: true
+        description: Empreinte de contenu approuvée du candidat
+      previous_sha256:
+        type: string
+        required: true
+        description: Empreinte approuvée du contenu immuable de la version précédente
+      with_preparation:
+        type: boolean
+        required: true
+        description: Un reçu distinct de préparation du HEAD est attendu
+        default: true
 
 permissions:
   contents: read
@@ -22,6 +48,17 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
+      - name: Valider les références approuvées hors réseau
+        env:
+          REC_APPROVED_AUTOMATION_SHA: ${{ inputs.automation_sha }}
+          REC_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          REC_OPERATION_REFERENCE: ${{ inputs.operation_reference }}
+          REC_APPROVED_SOURCE_SHA: ${{ inputs.source_sha }}
+          REC_APPROVED_CANDIDATE_HASH: ${{ inputs.candidate_sha256 }}
+          REC_APPROVED_PREVIOUS_HASH: ${{ inputs.previous_sha256 }}
+          REC_EXPECT_INSTALLATION: ${{ inputs.with_preparation }}
+          REC_AUTOMATION_ENABLED: ${{ vars.REC_AUTOMATION_ENABLED }}
+        run: node scripts/rec-automation/diagnose-pending-one-run.mjs validate
       - name: Tester les protections sans secrets Google
         run: node --test tests/rec-automation/*.test.mjs
   diagnose:
@@ -37,8 +74,15 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
-      - name: Examiner exclusivement le reçu pending et la version publique REC
+      - name: Examiner le reçu exact et la version active REC
         env:
+          REC_APPROVED_AUTOMATION_SHA: ${{ inputs.automation_sha }}
+          REC_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          REC_OPERATION_REFERENCE: ${{ inputs.operation_reference }}
+          REC_APPROVED_SOURCE_SHA: ${{ inputs.source_sha }}
+          REC_APPROVED_CANDIDATE_HASH: ${{ inputs.candidate_sha256 }}
+          REC_APPROVED_PREVIOUS_HASH: ${{ inputs.previous_sha256 }}
+          REC_EXPECT_INSTALLATION: ${{ inputs.with_preparation }}
           REC_AUTOMATION_ENABLED: ${{ vars.REC_AUTOMATION_ENABLED }}
           REC_GATEWAY_TRANSPORT: 'true'
           REC_SCRIPT_ID: ${{ secrets.REC_SCRIPT_ID }}

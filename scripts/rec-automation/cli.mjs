@@ -7,6 +7,7 @@ import {operate} from './core.mjs';
 import {compareRecFiles} from './compare.mjs';
 import {publishOneRun} from './one-run.mjs';
 
+const reportPublication=evidence=>process.stdout.write(JSON.stringify({publicationConfirmation:evidence})+'\n');
 const mask=value=>process.stdout.write('::add-mask::'+String(value).replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A')+'\n');
 function summary(result,env) {
   const text=JSON.stringify(result,null,2);
@@ -54,8 +55,9 @@ export async function main(args=process.argv.slice(2),env=process.env) {
   const api=new Google({policy,mask});await api.authenticate(credentials);
   if(mode==='publish') {
     const result=await publishOneRun({candidate,api,store:new PrivateDrive(api),policy,
-      runId:env.GITHUB_RUN_ID,auditConfirmed:env.REC_AUDIT_CONFIRMED==='true'});
-    summary(result,env);return;
+      runId:env.GITHUB_RUN_ID,auditConfirmed:env.REC_AUDIT_CONFIRMED==='true',reportPublication});
+    const {installBackupTag,deployBackupTag,...safeResult}=result;
+    summary(safeResult,env);return;
   }
   if(operation==='compare') {
     // Le comparateur n'instancie jamais PrivateDrive ni aucun chemin d'écriture.
@@ -65,7 +67,7 @@ export async function main(args=process.argv.slice(2),env=process.env) {
     auditConfirmed:env.REC_AUDIT_CONFIRMED==='true',expectedHeadHash:env.REC_EXPECTED_HEAD_HASH || '',
     backupTag:env.REC_BACKUP_REFERENCE || '',backupHash:env.REC_BACKUP_HASH || '',
     recoveryTag:env.REC_RECOVERY_REFERENCE || '',restoreDeployment:env.REC_RESTORE_DEPLOYMENT==='true'};
-  const result=await operate({request,api,store:new PrivateDrive(api),policy});summary(result,env);
+  const result=await operate({request,api,store:new PrivateDrive(api),policy,reportPublication});summary(result,env);
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   main().catch(error=>{

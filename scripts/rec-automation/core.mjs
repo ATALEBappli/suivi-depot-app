@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {inspectPendingDeploy,RECOVERY} from './inspect-pending-deploy.mjs';
+import {checkManifestDeployment,checkPinnedDeployment,pinnedDeploymentProof,updateAndConfirm,verifyVersionContent} from './confirm-deployment.mjs';
 import {TARGET,Refusal,requireThat,digest,isHash,isTag,canonical,contentOf,contentHash,
   privateManifest,candidateOf,checkIdentity,checkFile,checkDeployment,deploymentState} from './validation.mjs';
 
@@ -8,7 +9,7 @@ import {TARGET,Refusal,requireThat,digest,isHash,isTag,canonical,contentOf,conte
 async function readStage(stage,operation) {
   try {return await operation();}
   catch(error) {
-    if(error instanceof Refusal && ['GOOGLE_READ_FAILED','GOOGLE_READ_INTERRUPTED'].includes(error.code))
+    if(error instanceof Refusal && ['GOOGLE_READ_FAILED','GOOGLE_READ_INTERRUPTED','GOOGLE_READ_TRANSIENT'].includes(error.code))
       throw new Refusal(error.code+'_'+stage);
     throw error;
   }
@@ -18,11 +19,13 @@ export async function inspect({api,policy}) {
   const project=await readStage('SCRIPT_PROJECT',()=>api.project());
   requireThat(project?.scriptId===policy.scriptId && project.title===policy.pins.title && !project.parentId,'WRONG_PROJECT');
   const allowed=[policy.ownerEmail,policy.email];
-  checkFile(await readStage('SCRIPT_FILE',()=>api.fileMetadata(policy.scriptId)),{owner:policy.ownerEmail,allowed,editor:policy.email,mime:'application/vnd.google-apps.script'});
-  checkFile(await readStage('SHEET_FILE',()=>api.fileMetadata(policy.sheetId)),{owner:policy.ownerEmail,allowed,editor:policy.email,mime:'application/vnd.google-apps.spreadsheet'});
+  const scriptFile=await readStage('SCRIPT_FILE',()=>api.fileMetadata(policy.scriptId));
+  checkFile(scriptFile,{owner:policy.ownerEmail,allowed,editor:policy.email,mime:'application/vnd.google-apps.script'});
+  const sheetFile=await readStage('SHEET_FILE',()=>api.fileMetadata(policy.sheetId));
+  checkFile(sheetFile,{owner:policy.ownerEmail,allowed,editor:policy.email,mime:'application/vnd.google-apps.spreadsheet'});
   const raw=await readStage('SCRIPT_CONTENT',()=>api.getContent());requireThat(raw.scriptId===policy.scriptId,'WRONG_CONTENT_TARGET');
   const content=contentOf(raw),deployments=await readStage('SCRIPT_DEPLOYMENTS',()=>api.deployments());
-  return {identity,content,headHash:contentHash(content),deployments,deploymentsState:deploymentState(deployments,policy,{inspect:true})};
+  return {identity,scriptFile,sheetFile,content,headHash:contentHash(content),deployments,deploymentsState:deploymentState(deployments,policy,{inspect:true})};
 }
 function mutatingReview(request, state) {
   requireThat(request.auditConfirmed===true,'MANUAL_AUDIT_REQUIRED');
@@ -55,17 +58,29 @@ async function checkedBackup(store,policy,state,now,uuid) {
   requireThat(saved && digest(saved.value)===hash,'BACKUP_VERIFICATION_FAILED');
   return {tag:value.tag,hash};
 }
-function backupValue(saved,policy,expectedHash) {
+export function backupValue(saved,policy,expectedHash,{serialized=false}={}) {
   requireThat(saved && isHash(expectedHash) && digest(saved.value)===expectedHash,'BACKUP_HASH_MISMATCH');
   const b=saved.value;
   requireThat(b.schema===1 && b.kind==='backup' && b.targetHash===policy.pins.scriptHash && b.sheetHash===policy.pins.sheetHash && b.account===policy.email,'WRONG_BACKUP_TARGET');
   requireThat(contentHash(b.content)===b.headHash,'CORRUPT_BACKUP');
   privateManifest(contentOf(b.content).manifest,{baseline:true,gatewayTransport:policy.gatewayTransport});
-  deploymentState(b.deployments,policy);
+  deploymentState(b.deployments,policy,{inspect:serialized});
   return b;
 }
 
-export async function operate({request,api,store,policy,now=()=>new Date().toISOString(),uuid=randomUUID}) {
+export async function operate(options) {
+  const {request,reportPublication=()=>{}}=options;
+  let reported=false;
+  try {
+    return await execute({...options,reportPublication:evidence=>{reported=true;reportPublication(evidence);}});
+  } catch(error) {
+    if(request.operation==='deploy' && options.policy.deploymentId && !reported)
+      reportPublication({phase:'before_put',state:'not_attempted',code:error instanceof Refusal?error.code:'PUBLICATION_FAILED'});
+    throw error;
+  }
+}
+
+async function execute({request,api,store,policy,reportPublication,confirmation,now=()=>new Date().toISOString(),uuid=randomUUID}) {
   requireThat(['inspect','install','deploy','restore'].includes(request.operation),'INVALID_OPERATION');
   const state=await inspect({api,policy});
   const pending=request.operation==='inspect'?await readStage('PRIVATE_DRIVE',()=>store.pending()):await store.pending();
@@ -80,6 +95,11 @@ export async function operate({request,api,store,policy,now=()=>new Date().toISO
     sourceSha:candidate?.sourceSha || null,expectedHeadHash:request.expectedHeadHash,
     backupTag:request.backupTag || null,backupHash:request.backupHash || null,
     restoreDeployment:request.restoreDeployment===true,recoveryTag:request.recoveryTag || null};
+  if(request.installationTag) {
+    requireThat(request.operation==='deploy' && /^gha-[0-9]+-deploy$/.test(request.requestTag) &&
+      request.installationTag===request.requestTag.replace(/-deploy$/,'-install'),'INVALID_INSTALLATION_REFERENCE');
+    intent.installationTag=request.installationTag;
+  }
   const intentHash=digest(intent);
   const previous=await store.read('operation',request.requestTag);
   if(previous) {
@@ -119,6 +139,13 @@ export async function operate({request,api,store,policy,now=()=>new Date().toISO
     account:policy.email,status:'pending',operation:request.operation,intentHash,checkpoint,
     createdAt:now(),headBeforeHash:state.headHash,deploymentsBefore:state.deploymentsState,
     desiredHash:contentHash(desired),sourceSha:candidate?.sourceSha || null};
+  const pinnedUpdate=request.operation==='deploy' && Boolean(policy.deploymentId);
+  const baseline=pinnedUpdate?state.deployments.find(d=>d.deploymentId===policy.deploymentId):null;
+  if(pinnedUpdate) {
+    checkPinnedDeployment(baseline,policy);
+    checkManifestDeployment(candidate.manifest,baseline);
+    record.publication={schema:1,stage:'before_version',installationTag:request.installationTag || null};
+  }
   let operationFile;
   if(recovery) {
     // Même verrou persistant pendant une reprise : pas de deuxième pending.
@@ -127,8 +154,23 @@ export async function operate({request,api,store,policy,now=()=>new Date().toISO
     await store.update(operationFile,{...record,tag:recovery.value.tag});
   } else operationFile=await store.create('operation',record.tag,record);
   const lockTag=recovery?.value.tag || record.tag;
-  const locked=await store.read('operation',lockTag);
+  let locked=await store.read('operation',lockTag);
   requireThat(locked && locked.value.status==='pending' && locked.value.intentHash===intentHash,'OPERATION_CHECKPOINT_FAILED');
+  if(pinnedUpdate)requireThat(locked.id===operationFile.id && digest(locked.value)===digest(record),'OPERATION_CHECKPOINT_FAILED');
+  async function savePublication(stage,fields={}) {
+    const value={...locked.value,publication:{...locked.value.publication,stage,...fields}};
+    await store.update(locked,value);
+    const fresh=await store.read('operation',lockTag);
+    requireThat(fresh && fresh.id===locked.id && digest(fresh.value)===digest(value),'OPERATION_CHECKPOINT_FAILED');
+    locked=fresh;
+  }
+  async function verifyBeforePut() {
+    await checkUnchanged(api,policy,state);
+    const current=await api.getDeployment();
+    checkPinnedDeployment(current,policy);
+    // Compare the effective configuration even if scriptId is omitted on one route.
+    requireThat(canonical(pinnedDeploymentProof(current))===canonical(pinnedDeploymentProof(baseline)),'DEPLOYMENTS_CHANGED');
+  }
   await checkUnchanged(api,policy,state);
 
   let versionNumber=null,deployment=null;
@@ -141,19 +183,30 @@ export async function operate({request,api,store,policy,now=()=>new Date().toISO
       checkDeployment(deployment,policy,restoreVersion);versionNumber=restoreVersion;
     }
   } else {
-    const version=await api.createVersion('REC '+candidate.sourceSha+' '+record.tag);
-    requireThat(version.scriptId===policy.scriptId && Number.isInteger(version.versionNumber) && version.versionNumber>0,'VERSION_VERIFICATION_FAILED');
+    const description='REC '+candidate.sourceSha+' '+record.tag;
+    if(pinnedUpdate)await savePublication('version_requested');
+    const version=await api.createVersion(description);
+    requireThat(version?.scriptId===policy.scriptId && Number.isSafeInteger(version.versionNumber) && version.versionNumber>0,'VERSION_VERIFICATION_FAILED');
     versionNumber=version.versionNumber;
-    const snapshot=await api.getContent(versionNumber);
-    requireThat(snapshot.scriptId===policy.scriptId && contentHash(snapshot)===candidate.contentHash,'VERSION_CONTENT_CHANGED');
-    privateManifest(contentOf(snapshot).manifest,{gatewayTransport:policy.gatewayTransport});
-    await checkUnchanged(api,policy,state);
-    deployment=policy.deploymentId?
-      await api.updateDeployment(policy.deploymentId,versionNumber,'REC '+candidate.sourceSha+' '+record.tag):
-      await api.createDeployment(versionNumber,'REC '+candidate.sourceSha+' '+record.tag);
-    checkDeployment(deployment,policy,versionNumber);
+    await verifyVersionContent(api,policy,versionNumber,candidate.contentHash);
+    if(pinnedUpdate) {
+      requireThat(versionNumber>baseline.deploymentConfig.versionNumber && version.description===description,'VERSION_VERIFICATION_FAILED');
+      await savePublication('version_verified',{versionNumber,description,contentHash:candidate.contentHash,
+        baselineHash:digest(pinnedDeploymentProof(baseline))});
+      await verifyBeforePut();
+      await savePublication('put_armed');
+      const pending=await store.pending();
+      requireThat(pending.length===1 && pending[0].id===locked.id && digest(pending[0].value)===digest(locked.value),'OPERATION_CHANGED');
+      await verifyBeforePut();
+      deployment=await updateAndConfirm({...confirmation,api,policy,baseline,version:versionNumber,
+        description,hash:candidate.contentHash,report:reportPublication});
+    } else {
+      await checkUnchanged(api,policy,state);
+      deployment=await api.createDeployment(versionNumber,description);
+      checkDeployment(deployment,policy,versionNumber);
+    }
   }
-  if(deployment) {
+  if(deployment && !pinnedUpdate) {
     const remote=(await api.deployments()).find(d=>d.deploymentId===deployment.deploymentId);
     checkDeployment(remote,policy,versionNumber);
   }

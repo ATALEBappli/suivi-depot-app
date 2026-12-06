@@ -7,6 +7,7 @@ export const SCOPES=Object.freeze([
   'https://www.googleapis.com/auth/drive.metadata.readonly',
   'https://www.googleapis.com/auth/drive.file'
 ]);
+const TRANSIENT_STATUS=new Set([408,429,500,502,503,504]);
 const META='id,mimeType,trashed,driveId,owners(emailAddress),permissions(type,role,emailAddress),capabilities(canEdit),appProperties';
 
 // Endpoints fixes, pas de retries automatiques ni de suivi de redirections OAuth.
@@ -34,28 +35,37 @@ export class Google {
     }
     this.token=data.access_token;this.expiresAt=Date.now()+data.expires_in*1000;
   }
-  async request(method,url,body,headers={}) {
+  async request(method,url,body,headers={},signal=AbortSignal.timeout(30000)) {
     requireThat(this.token && Date.now()+60000<this.expiresAt,'OAUTH_TOKEN_EXPIRED');
     const parsed=new URL(url);
     requireThat(parsed.protocol==='https:' && !parsed.port && !parsed.username && !parsed.password && !parsed.hash &&
       ['script.googleapis.com','www.googleapis.com','openidconnect.googleapis.com'].includes(parsed.hostname),'UNEXPECTED_GOOGLE_HOST');
     let response;
-    try {response=await this.fetcher(url,{method,redirect:'error',signal:AbortSignal.timeout(30000),
+    try {response=await this.fetcher(url,{method,redirect:'error',signal,
       headers:{Authorization:'Bearer '+this.token,...(body!==undefined?{'Content-Type':'application/json'}:{}),...headers},
       body:body===undefined?undefined:typeof body==='string'?body:JSON.stringify(body)});
     }catch{throw new Refusal(method==='GET'?'GOOGLE_READ_INTERRUPTED':'GOOGLE_WRITE_UNCERTAIN',method!=='GET');}
-    if(!response.ok)throw new Refusal(method==='GET'?'GOOGLE_READ_FAILED':'GOOGLE_WRITE_FAILED',method!=='GET');
-    try {return await response.json();}catch{throw new Refusal(method==='GET'?'INVALID_GOOGLE_RESPONSE':'GOOGLE_WRITE_UNCERTAIN',method!=='GET');}
+    if(!response.ok) {
+      const transient=TRANSIENT_STATUS.has(response.status);
+      const code=method==='GET'?(transient?'GOOGLE_READ_TRANSIENT':'GOOGLE_READ_FAILED'):
+        (transient?'GOOGLE_WRITE_UNCERTAIN':'GOOGLE_WRITE_FAILED');
+      throw new Refusal(code,method!=='GET');
+    }
+    try {return await response.json();}catch{throw new Refusal(method==='GET'?(signal.aborted?'GOOGLE_READ_INTERRUPTED':'INVALID_GOOGLE_RESPONSE'):'GOOGLE_WRITE_UNCERTAIN',method!=='GET');}
   }
   identity(){return this.request('GET','https://openidconnect.googleapis.com/v1/userinfo');}
   project(){return this.request('GET',this.projectUrl());}
   projectUrl(){return 'https://script.googleapis.com/v1/projects/'+encodeURIComponent(this.policy.scriptId);}
-  getContent(version) {
+  getContent(version,signal) {
     requireThat(version===undefined || (Number.isInteger(version) && version>0),'INVALID_VERSION');
-    return this.request('GET',this.projectUrl()+'/content'+(version===undefined?'':'?versionNumber='+version));
+    return this.request('GET',this.projectUrl()+'/content'+(version===undefined?'':'?versionNumber='+version),undefined,{},signal);
   }
   updateContent(content){return this.request('PUT',this.projectUrl()+'/content',content);}
   createVersion(description){return this.request('POST',this.projectUrl()+'/versions',{description});}
+  getVersion(version) {
+    requireThat(Number.isSafeInteger(version) && version>0,'INVALID_VERSION');
+    return this.request('GET',this.projectUrl()+'/versions/'+version);
+  }
   async versions() {
     const all=[];let token;
     for(let page=0;page<5;page++) {
@@ -75,6 +85,13 @@ export class Google {
       if(!data.nextPageToken)return all;token=data.nextPageToken;
     }
     throw new Refusal('TOO_MANY_DEPLOYMENTS');
+  }
+  async getDeployment(signal) {
+    const id=this.policy.deploymentId;
+    requireThat(id,'UNEXPECTED_DEPLOYMENT_ID');
+    const result=await this.request('GET',this.projectUrl()+'/deployments/'+encodeURIComponent(id),undefined,{},signal);
+    requireThat(result?.deploymentId===id,'UNEXPECTED_DEPLOYMENT_ID');
+    return rememberDeploymentProject(result,this.policy.scriptId);
   }
   createDeployment(version,description){return this.request('POST',this.projectUrl()+'/deployments',{versionNumber:version,manifestFileName:'appsscript',description});}
   updateDeployment(id,version,description) {
