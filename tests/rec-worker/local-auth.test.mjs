@@ -4,10 +4,11 @@ import {randomUUID,pbkdf2Sync} from 'node:crypto';
 import {localApplication,cleanupLocal} from '../../rec-worker/local-auth.mjs';
 import {passwordRecord,verifyPassword,passwordPolicy,derivePasswordHmac} from '../../rec-worker/passwords.mjs';
 import {authorized} from '../../rec-server/bridge.mjs';
-import {backendConfig} from '../../rec-server/security.mjs';
+import {backendConfig,mac} from '../../rec-server/security.mjs';
 import {localWorker} from './harness.mjs';
 import {routes} from '../../rec-worker/routes.mjs';
 const origin='https://rec-fictif.compte-fictif.workers.dev',password='Fictitious password test 2026!',record=await passwordRecord(password);
+const scriptFixture='https://script.google.com/macros/s/AKfycbwWb1T3lPQhsa2mflZVhvdhF04Bic5X5wGoQhmwsTHa4RkqZgcqYm8R5lGrGtqVBOk1hA/exec';
 test('edge REC transmet toujours son propre état backend au DO, jamais celui du client',async()=>{
  const observed=[];
  const env={REC_AUTH_MODE:'local',REC_BACKEND_ENABLED:'true',REC_AUTH:{idFromName:()=> 'rec-auth-v1',get:()=>({fetch:async r=>{
@@ -98,7 +99,7 @@ test('diagnostic du pont REC : classes non sensibles sans divulgation des erreur
  const s=setup(),session=await login(s);s.env.REC_BACKEND_ENABLED='true';
  // L'URL et la clé sont fictives : le pont est injecté et aucun réseau n'est appelé.
  s.env.REC_GATEWAY_KEY='a'.repeat(64);
- s.env.REC_APPS_SCRIPT_URL='https://script.google.com/macros/s/AKfycbwWb1T3lPQhsa2mflZVhvdhF04Bic5X5wGoQhmwsTHa4RkqZgcqYm8R5lGrGtqVBOk1hA/exec';
+ s.env.REC_APPS_SCRIPT_URL=scriptFixture;
  const cases={REC_CONNECTION_FAILED:'REC_GATEWAY_CONNECTION_FAILED',GOOGLE_REDIRECT_REFUSED:'REC_GATEWAY_REDIRECT_REFUSED',REC_RESPONSE_NOT_AUTHENTICATED:'REC_GATEWAY_SIGNATURE_INVALID',REC_RESPONSE_REPLAY:'REC_GATEWAY_NONCE_INVALID',REC_TARGET_NOT_CONFIRMED:'REC_GATEWAY_TARGET_INVALID',REC_GATEWAY_REDIRECT_INVALID:'REC_GATEWAY_REDIRECT_INVALID',REC_GATEWAY_FETCH_FAILED:'REC_GATEWAY_FETCH_FAILED',REC_GATEWAY_POST_FAILED:'REC_GATEWAY_POST_FAILED',REC_GATEWAY_REDIRECT_FETCH_FAILED:'REC_GATEWAY_REDIRECT_FETCH_FAILED',REC_GATEWAY_SIGNING_FAILED:'REC_GATEWAY_SIGNING_FAILED',REC_GATEWAY_INVALID_JSON:'REC_GATEWAY_INVALID_JSON',REC_GATEWAY_INVALID_ENVELOPE:'REC_GATEWAY_INVALID_ENVELOPE','sensitive raw backend failure':'REC_GATEWAY_UNAVAILABLE'};
  for(const[source,expected]of Object.entries(cases)){
   s.handler=localApplication(s.env,s.storage,{call:async()=>{throw Error(source);}});
@@ -109,4 +110,39 @@ test('diagnostic du pont REC : classes non sensibles sans divulgation des erreur
  delete s.env.REC_GATEWAY_KEY;
  s.handler=localApplication(s.env,s.storage,{call:async()=>{throw Error('should not call');}});
  assert.equal((await post(s,'api',{action:'rec.status'},session)).error,'REC_BACKEND_CONFIGURATION_INVALID');
+});
+
+test('route Worker locale : la session et le CSRF précèdent le seul POST v3',async t=>{
+ const s=setup();
+ s.env.REC_BACKEND_ENABLED='true';
+ s.env.REC_APPS_SCRIPT_URL=scriptFixture;
+ s.env.REC_GATEWAY_KEY='a'.repeat(64);
+ const calls=[];
+ t.mock.method(globalThis,'fetch',async(url,options)=>{
+  assert.equal(url,scriptFixture);
+  assert.equal(options.method,'POST');
+  const envelope=JSON.parse(options.body),read=JSON.parse(envelope.payload);
+  assert.equal(envelope.mac,mac(envelope.payload,s.env.REC_GATEWAY_KEY));
+  assert.equal(read.version,3);
+  assert.equal(read.request.action,'rec.reference');
+  assert.equal(read.actor.role,'admin');
+  calls.push(read);
+  const payload=JSON.stringify({version:3,nonce:read.nonce,target:read.target,response:{ok:true,units:[]}});
+  return Response.json({payload,mac:mac(payload,s.env.REC_GATEWAY_KEY)});
+ });
+ const body={action:'rec.reference'},session=await login(s);
+ assert.equal(session.ok,true);
+ assert.equal((await post(s,'api',body)).error,'SESSION_REQUIRED');
+ assert.equal((await post(s,'api',body,session,{Origin:'https://other.invalid'})).error,'FORBIDDEN');
+ assert.equal((await post(s,'api',body,session,{'X-REC-CSRF':'bad'})).error,'FORBIDDEN');
+ assert.deepEqual(calls,[]);
+ assert.equal((await post(s,'api',body,session)).ok,true);
+ assert.equal(calls.length,1);
+ assert.equal((await post(s,'logout',{},session)).ok,true);
+ assert.equal((await post(s,'api',body,session)).error,'SESSION_REQUIRED');
+ const expiring=await login(s);
+ assert.equal(expiring.ok,true);
+ s.advance();
+ assert.equal((await post(s,'api',body,expiring)).error,'SESSION_REQUIRED');
+ assert.equal(calls.length,1);
 });

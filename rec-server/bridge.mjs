@@ -6,14 +6,25 @@ export function authorized(body,user){
  if(['v2.simulate','v2.write','v2.import','finance.configure','rec.testTransaction.create'].includes(body.action))requireThat(user.role==='admin','FORBIDDEN');
  if(['finance.preview','finance.write'].includes(body.action))requireThat(['admin','manager'].includes(user.role),'FORBIDDEN');
 }
-export function bridge(config,{fetcher=fetch,now=Date.now,nonce=random}={}) {
+const localSingleVersion=3;
+const responseLimit=3_000_000;
+const targetEnvelopeAllowance=256;
+const expectedTarget=Object.freeze({environment:'REC',scriptHash:pins.script,sheetHash:pins.sheet});
+const targetMatches=target=>target?.environment===expectedTarget.environment &&
+ target.scriptHash===expectedTarget.scriptHash && target.sheetHash===expectedTarget.sheetHash;
+
+export function bridge(config,{fetcher=fetch,now=Date.now,nonce=random,singleExecution=false}={}) {
  function googleResponseUrl(value){
   let url;try{url=new URL(value);}catch{throw Error('REC_GATEWAY_REDIRECT_INVALID');}
   requireThat(url.protocol==='https:' && url.hostname==='script.googleusercontent.com' && !url.username && !url.password && !url.port,'GOOGLE_REDIRECT_REFUSED');
   return url;
  }
- async function signed(body,user) {
-  const id=nonce(),payload=JSON.stringify({version:user.authMode==='local'?2:1,timestamp:now(),nonce:id,actor:user.authMode==='local'?{id:user.id,role:user.role,authVersion:user.version}:{email:user.email,sub:user.sub},request:body});
+ async function signed(body,user,{single=false}={}) {
+  const local=user.authMode==='local',id=nonce();
+  const version=single?localSingleVersion:local?2:1;
+  const actor=local?{id:user.id,role:user.role,authVersion:user.version}:{email:user.email,sub:user.sub};
+  const payload=JSON.stringify({version,timestamp:now(),nonce:id,actor,request:body,
+   ...(single?{target:expectedTarget}:{})});
   let signedPayload;try{signedPayload=mac(payload,config.key);}catch{throw Error('REC_GATEWAY_SIGNING_FAILED');}
   // Un POST a peut-être été exécuté avant un échec réseau : aucun nouvel essai automatique.
   let r;try{r=await fetcher(config.endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'rec.gateway',payload,mac:signedPayload}),redirect:'manual',signal:AbortSignal.timeout(45000)});}catch{throw Error('REC_GATEWAY_POST_FAILED');}
@@ -47,14 +58,24 @@ export function bridge(config,{fetcher=fetch,now=Date.now,nonce=random}={}) {
   requireThat(r.ok,'REC_CONNECTION_FAILED');let envelope;
   try{envelope=await r.json();}catch{throw Error('REC_GATEWAY_INVALID_JSON');}
   requireThat(envelope && typeof envelope==='object','REC_GATEWAY_INVALID_ENVELOPE');
-  requireThat(typeof envelope.payload==='string' && envelope.payload.length<3000000 && equal(envelope.mac,mac(envelope.payload,config.key)),'REC_RESPONSE_NOT_AUTHENTICATED');
+  const envelopeLimit=responseLimit+(single?targetEnvelopeAllowance:0);
+  requireThat(typeof envelope.payload==='string' && envelope.payload.length<envelopeLimit && equal(envelope.mac,mac(envelope.payload,config.key)),'REC_RESPONSE_NOT_AUTHENTICATED');
   let result;try{result=JSON.parse(envelope.payload);}catch{throw Error('REC_GATEWAY_INVALID_ENVELOPE');}
-  requireThat(result && result.nonce===id,'REC_RESPONSE_REPLAY');return result.response;
+  requireThat(result && result.nonce===id,'REC_RESPONSE_REPLAY');
+  if(single){
+   requireThat(result.version===localSingleVersion && targetMatches(result.target),'REC_TARGET_NOT_CONFIRMED');
+   requireThat(result.response && !Array.isArray(result.response) && typeof result.response.ok==='boolean' &&
+    (envelope.payload.length<responseLimit || JSON.stringify({nonce:result.nonce,response:result.response}).length<responseLimit),'REC_GATEWAY_INVALID_ENVELOPE');
+  }
+  return result.response;
  }
  return async(body,user)=>{
   authorized(body,user);
+  // Le choix est local et définitif avant le POST. Une réponse ambiguë ou
+  // incompatible ne peut jamais provoquer une nouvelle soumission métier.
+  if(singleExecution && user.authMode==='local' && body.action!=='rec.status')return signed(body,user,{single:true});
   const status=await signed({action:'rec.status'},user);
-  requireThat(status.ok && status.environment==='REC' && status.scriptHash===pins.script && status.sheetHash===pins.sheet,'REC_TARGET_NOT_CONFIRMED');
+  requireThat(status.ok && targetMatches(status),'REC_TARGET_NOT_CONFIRMED');
   if(body.action==='rec.status')return status;
   return signed(body,user);
  };

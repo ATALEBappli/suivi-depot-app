@@ -175,18 +175,37 @@ function _recHex_(value) {
 }
 function _recMac_(payload,key) {return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(payload,key,Utilities.Charset.UTF_8)).replace(/=+$/,'');}
 function _recEqual_(a,b) {if(typeof a!=='string' || typeof b!=='string' || a.length!==b.length)return false;let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0;}
+const REC_LOCAL_SINGLE_VERSION=3;
+const REC_REQUEST_LIMIT=600000;
+const REC_TARGET_ENVELOPE_ALLOWANCE=256;
 function _recGateway_(body) {
-  let verified=false,request,key;
+  let verified=false,request,key,targetProof;
+  const signedResponse=response=>{
+    const payload=JSON.stringify({nonce:request.nonce,response,
+      ...(targetProof?{version:REC_LOCAL_SINGLE_VERSION,target:targetProof}:{})});
+    return _json_({payload,mac:_recMac_(payload,key)});
+  };
   try {
     const p=PropertiesService.getScriptProperties();
     key=p.getProperty('REC_GATEWAY_KEY');
-    if(!key || !/^[a-f0-9]{64}$/.test(key) || typeof body.payload!=='string' || body.payload.length>600000 || !_recEqual_(body.mac,_recMac_(body.payload,key)))throw Error('FORBIDDEN');
+    if(!key || !/^[a-f0-9]{64}$/.test(key) || typeof body.payload!=='string' || body.payload.length>REC_REQUEST_LIMIT+REC_TARGET_ENVELOPE_ALLOWANCE || !_recEqual_(body.mac,_recMac_(body.payload,key)))throw Error('FORBIDDEN');
     request=JSON.parse(body.payload);
-    if(![1,2].includes(request.version) || !Number.isFinite(request.timestamp) || Math.abs(Date.now()-request.timestamp)>120000 || typeof request.nonce!=='string' || !/^[A-Za-z0-9_-]{43}$/.test(request.nonce))throw Error('FORBIDDEN');
-    const targetId=p.getProperty('REC_SPREADSHEET_ID') || '',scriptHash=_recHex_(ScriptApp.getScriptId()),sheetHash=_recHex_(targetId);
-    if(p.getProperty('APP_ENV')!=='REC' || scriptHash!=='78e98c211f7c0a055fd26ef132598d27e4e91d6fac2adacf9e3c71f7015d0d71' || sheetHash!=='defa8602371f49e0c1f118047af17a5c72c06f858d436884c3f1d902a98cce95')throw Error('FORBIDDEN');
+    if(![1,2,REC_LOCAL_SINGLE_VERSION].includes(request?.version) || !Number.isFinite(request.timestamp) || Math.abs(Date.now()-request.timestamp)>120000 || typeof request.nonce!=='string' || !/^[A-Za-z0-9_-]{43}$/.test(request.nonce))throw Error('FORBIDDEN');
+    const single=request.version===REC_LOCAL_SINGLE_VERSION;
+    if(single){
+      _object_(request,['version','timestamp','nonce','actor','request','target']);
+      _object_(request.target,['environment','scriptHash','sheetHash']);
+      _object_(request.actor,['id','role','authVersion']);
+      if(body.payload.length>REC_REQUEST_LIMIT && JSON.stringify({...request,target:undefined}).length>REC_REQUEST_LIMIT)throw Error('FORBIDDEN');
+      if(!REC_SIGNED_TRANSPORT || request.request?.action==='rec.status')throw Error('FORBIDDEN');
+    }else if(body.payload.length>REC_REQUEST_LIMIT)throw Error('FORBIDDEN');
+    const environment=p.getProperty('APP_ENV'),targetId=p.getProperty('REC_SPREADSHEET_ID') || '';
+    const scriptHash=_recHex_(ScriptApp.getScriptId()),sheetHash=_recHex_(targetId);
+    if(environment!=='REC' || scriptHash!=='78e98c211f7c0a055fd26ef132598d27e4e91d6fac2adacf9e3c71f7015d0d71' || sheetHash!=='defa8602371f49e0c1f118047af17a5c72c06f858d436884c3f1d902a98cce95')throw Error('FORBIDDEN');
+    if(single && (request.target.environment!==environment || request.target.scriptHash!==scriptHash ||
+      request.target.sheetHash!==sheetHash))throw Error('FORBIDDEN');
     const actor=request.actor;let user;
-    if(request.version===2){
+    if(request.version===2 || single){
       if(p.getProperty('REC_AUTH_MODE')!=='local' || p.getProperty('REC_LOCAL_AUTH_ENABLED')!=='1' ||
         !actor || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(actor.id) ||
         !['admin','manager','reader'].includes(actor.role) || !Number.isSafeInteger(actor.authVersion) || actor.authVersion<1)throw Error('FORBIDDEN');
@@ -202,13 +221,22 @@ function _recGateway_(body) {
     if(['v2.simulate','v2.write','v2.import','rec.testTransaction.create','finance.configure'].includes(action) && user.role!=='admin')throw Error('FORBIDDEN');
     if(['finance.preview','finance.write'].includes(action) && !['admin','manager'].includes(user.role))throw Error('FORBIDDEN');
     _recVerifiedActor_={email:user.email,sub:user.sub,role:user.role,targetId};
-    // Avant le nonce, valider la cible et les schémas sans charger les journaux.
-    const context=_sheetContext_();
+    // Conserver l'ordre historique pour les enveloppes v1/v2.
+    let context=single?null:_sheetContext_();
+    // En v3 le nonce est réservé avant l'ouverture Sheets. Dans tous les
+    // modes, son verrou est relâché avant toute acquisition métier.
     const lock=LockService.getScriptLock();lock.waitLock(10000);
     try {
       const cache=CacheService.getScriptCache(),nonceKey='rec:'+request.nonce;
       if(cache.get(nonceKey))throw Error('FORBIDDEN');cache.put(nonceKey,'1',300);
     } finally {lock.releaseLock();}
+    if(single){
+      // Même contrôle que rec.status : identité du classeur ouvert et en-têtes.
+      // Le handler réutilise ce contexte au cours de cette exécution.
+      context=_sheetContext_();
+      context.checkTarget();
+      targetProof={environment,scriptHash,sheetHash};
+    }
     verified=true;
     if(action==='rec.status')context.checkTarget();
     const response=action==='rec.status'
@@ -218,9 +246,9 @@ function _recGateway_(body) {
       : action==='rec.testTransaction.list' ? _recTestList_(context)
       : action==='rec.testTransaction.create' ? _recTestCreate_(request.request,context)
       : _v2Dispatch_(request.request,context);
-    const payload=JSON.stringify({nonce:request.nonce,response});return _json_({payload,mac:_recMac_(payload,key)});
+    return signedResponse(response);
   }catch {
-    if(verified){const payload=JSON.stringify({nonce:request.nonce,response:{ok:false,error:'REC_REQUEST_FAILED'}});return _json_({payload,mac:_recMac_(payload,key)});}
+    if(verified)return signedResponse({ok:false,error:'REC_REQUEST_FAILED'});
     return _json_({ok:false,error:'FORBIDDEN'});
   }finally{_recVerifiedActor_=null;}
 }
