@@ -321,3 +321,176 @@ test('AN05 : code local unique et marqueur explicite, cas ambigus inchangés',()
  assert.equal(JSON.stringify(r.tables),before);
  assert.deepEqual(r.writes,[]);
 });
+
+function functionalV1(extra={}){
+ const r=setup({REFERENTIEL_V2:'1'},extra);
+ const read=(scope,filters={})=>signed(r,{action:'finance.read',multisite:true,scope,...filters},'admin');
+ const configure=(change,expectedRevision=read('settings').revision,requestId=randomUUID())=>
+  signed(r,{action:'finance.configure',scope:'settings',expectedRevision,requestId,...change});
+ const preview=transaction=>signed(r,{action:'finance.preview',scope:'entry',multisite:true,transaction},'manager');
+ const writeBody=(transaction,p=preview(transaction),requestId=randomUUID())=>{
+  assert.equal(p.ok,true,JSON.stringify(p));
+  return {action:'finance.write',scope:'entry',multisite:true,transaction,expectedRevision:p.revision,previewHash:p.previewHash,requestId};
+ };
+ const write=body=>signed(r,body,'manager');
+ const save=transaction=>{
+  const body=writeBody(transaction);const result=write(body);
+  assert.equal(result.ok,true,JSON.stringify(result));return body;
+ };
+ return {r,read,configure,preview,writeBody,write,save};
+}
+const v1Day='2025-11-20';
+const treasury=(type,direction,amount,accountId,fields={})=>({type,direction,operationDate:v1Day,amount,accountId,...fields});
+test('V1 : simulation en lecture seule, neuf comptes, Maison, rejeu additif et réglages préservés',()=>{
+ const f=functionalV1(), before=JSON.stringify(f.r.tables);
+ const plan=f.read('settings').seedPlan;
+ assert.equal(plan.records.filter(r=>r.kind==='account' && r.type==='bank').length,7);
+ assert.deepEqual(plan.records.filter(r=>r.type==='cash').map(r=>[r.ownerId,r.currency]),[['shared','DZD'],['shared','EUR']]);
+ assert.equal(plan.records.some(r=>r.opening),false);
+ assert.equal(JSON.stringify(f.r.tables),before);
+ assert.deepEqual(f.r.writes,[]);
+ assert.equal(plan.sites[0].nom,'Maison');
+ const seedId=randomUUID();
+ const ref=signed(f.r,{action:'v2.read'});
+ assert.equal(signed(f.r,{action:'v2.write',expectedRevision:ref.revision,requestId:seedId,
+  command:{action:'site',data:plan.sites[0]}}).ok,true);
+ const initial=f.read('settings');
+ assert.ok(initial.seedPlan.activities.some(a=>a.id==='maison-locatif'));
+ assert.equal(signed(f.r,{action:'finance.configure',seed:true,requestId:seedId,expectedRevision:initial.revision},'manager').ok,false);
+ assert.equal(f.configure({seed:true},initial.revision,seedId).ok,true);
+ assert.equal(f.configure({seed:true},initial.revision,seedId).replayed,true);
+ const settings=f.read('settings'),owner=settings.records.find(r=>r.id==='personal');
+ assert.equal(settings.categories.find(c=>c.id==='property-taxes').frequency,'annual');
+ assert.equal(settings.categories.find(c=>c.id==='construction').subcategories[7].label,'Bouchareb');
+ assert.deepEqual(settings.seedPlan.categories,[]);
+ assert.equal(f.configure({record:{...owner,label:'Titulaire personnalisé'}}).ok,true);
+ const revisions=f.read('settings').revision;
+ assert.equal(f.configure({seed:true}).revision,revisions);
+ assert.equal(f.read('settings').records.find(r=>r.id==='personal').label,'Titulaire personnalisé');
+ assert.equal(f.read('settings').sites.some(s=>s.id==='headm' && s.nom==='HEADM'),true);
+ assert.equal(signed(f.r,{action:'v2.read'}).state.logements.length,0);
+});
+test('V1 : donation, aide, divers, travaux, références et plusieurs paiements du même trimestre',()=>{
+ const f=functionalV1();assert.equal(f.configure({seed:true}).ok,true);
+ const detailed={activity:'famille',direction:'out',category:'donation',operationDate:v1Day,amount:300,accountId:'cash-dzd',siteId:''};
+ assert.equal(f.preview(detailed).error,'INVALID_FINANCE');
+ for(const category of ['donation','family-aid'])f.save({...detailed,category,beneficiary:'Bénéficiaire fictif',reason:'Raison fictive'});
+ const miscellaneous={...detailed,category:'misc-in',direction:'in',description:'Vente fictive',accountId:'cash-eur'};
+ f.save(miscellaneous);
+ assert.equal(f.preview({...miscellaneous,description:''}).error,'INVALID_FINANCE');
+ f.save({...detailed,category:'misc-out',description:'Taxi fictif',siteId:'depot'});
+ assert.equal(f.configure({record:{id:'compteur-un',kind:'meter',siteId:'headm',categoryId:'sonelgaz',label:'Compteur fictif 01',active:true}}).ok,true);
+ const bill={...detailed,category:'sonelgaz',activity:'charges',siteId:'headm',chargeYear:2025,chargePeriod:4,meterId:'compteur-un'};
+ f.save(bill);f.save({...bill,description:'Régularisation fictive'});
+ assert.equal(f.preview({...bill,siteId:'depot'}).error,'INVALID_FINANCE');
+ assert.equal(f.preview({...bill,chargePeriod:5}).error,'INVALID_FINANCE');
+ f.save({...bill,category:'opeor',meterLabel:'Référence ponctuelle fictive',meterId:''});
+ f.save({...bill,category:'property-taxes',subcategoryId:'property-taxes-1',chargePeriod:1,meterId:'',meterLabel:'Référence fiscale fictive'});
+ const settings=f.read('settings');
+ const taxes=settings.categories.find(c=>c.id==='property-taxes');
+ assert.equal(f.configure({category:{...taxes,frequency:'quarterly'}}).ok,true);
+ f.save({...bill,category:taxes.id,subcategoryId:'property-taxes-2',meterId:'',meterLabel:'Foncier fictif'});
+ assert.equal(f.configure({record:{id:'contractor-1',kind:'contractor',label:'Intervenant fictif',active:true}}).ok,true);
+ f.save({...detailed,activity:'headm',siteId:'headm',category:'construction',subcategoryId:'construction-6',contractorId:'contractor-1'});
+ const history=f.read('summary').transactions;
+ assert.equal(history.filter(t=>t.category==='sonelgaz' && t.chargePeriod===4).length,2);
+ assert.deepEqual(history.filter(t=>t.category===taxes.id).map(t=>t.frequency),['annual','quarterly']);
+ assert.equal(history.find(t=>t.category==='misc-in').currency,'EUR');
+ assert.equal(history.find(t=>t.category==='construction').contractorLabel,'Intervenant fictif');
+ assert.equal(f.read('entry').transactions.length,0);
+});
+test('V1 : ouverture datée, retraits, dépôts, virements, change bidirectionnel et frais séparés',()=>{
+ const f=functionalV1();f.configure({seed:true});
+ let account=f.read('settings').records.find(a=>a.id==='personal-checking');
+ assert.equal(f.configure({record:{...account,opening:{amount:1000,date:'2025-01-01'}}}).ok,true);
+ assert.equal(f.read('bank').balances.find(b=>b.accountId==='cash-dzd').hasOpening,false);
+ f.save(treasury('withdrawal','in',100,'personal-checking',{destinationId:'cash-dzd'}));
+ f.save(treasury('deposit','out',20,'cash-dzd',{destinationId:'mother-checking'}));
+ f.save(treasury('transfer','out',30,'personal-checking',{destinationId:'personal-savings'}));
+ const first=f.save(treasury('exchange','out',50,'cash-dzd',{destinationId:'cash-eur',destinationAmount:2,fee:5}));
+ f.save(treasury('exchange','out',1,'cash-eur',{destinationId:'cash-dzd',destinationAmount:25}));
+ const closure=f.read('bank'), balance=id=>closure.balances.find(b=>b.accountId===id).cents;
+ assert.equal(balance('personal-checking'),87000);
+ assert.equal(balance('cash-dzd'),5000);
+ assert.equal(balance('cash-eur'),100);
+ assert.equal(balance('mother-checking'),2000);
+ assert.equal(f.read('bank',{ownerId:'mother',currency:'DZD'}).history.length,1);
+ const tx=f.read('summary').transactions.find(t=>t.requestId===first.requestId);
+ assert.equal(tx.rate,0.04);assert.equal(tx.feeCents,500);assert.equal(tx.movements.length,2);
+ assert.equal(f.preview(treasury('transfer','out',12,'cash-eur',{destinationId:'cash-dzd'})).error,'INVALID_FINANCE');
+ assert.equal(f.preview(treasury('withdrawal','in',12,'personal-checking',{destinationId:'cash-dzd',operationDate:'2024-01-01'})).error,'INVALID_ACCOUNT');
+ assert.equal(f.configure({record:{...account,opening:{amount:1000,date:'2026-01-01'}}}).error,'INVALID_FINANCE');
+ assert.equal(f.configure({record:{...account,currency:'EUR'}}).error,'INVALID_FINANCE');
+ const legacy=f.read(undefined);
+ assert.equal(legacy.transactions.length,0);
+});
+test('V1 : prêts multiples, remboursement partiel et intégral et révision concurrente',()=>{
+ const f=functionalV1();f.configure({seed:true});
+ const loan=f.save(treasury('loanGranted','out',100,'cash-eur',{person:'Personne fictive'}));
+ f.save(treasury('loanGranted','out',200,'cash-dzd',{person:'Personne fictive'}));
+ const debt=f.save(treasury('borrowing','in',300,'mother-checking',{person:'Personne fictive'}));
+ const installment=treasury('loanRepaid','in',60,'personal-euro',{loanId:loan.requestId});
+ const first=f.writeBody(installment),parallel=f.writeBody(installment);
+ assert.equal(f.write(first).ok,true);
+ assert.equal(f.write(parallel).error,'STALE_REVISION');
+ assert.equal(f.preview({...installment,accountId:'cash-dzd'}).error,'INVALID_LOAN');
+ assert.equal(f.preview({...installment,operationDate:'2025-10-10'}).error,'INVALID_LOAN');
+ f.save({...installment,amount:40});
+ f.save(treasury('debtRepaid','out',220,'cash-dzd',{loanId:debt.requestId}));
+ const loans=f.read('loans').loans;
+ assert.equal(loans.length,3);
+ assert.equal(loans.find(l=>l.id===loan.requestId).remainingCents,0);
+ assert.equal(loans.find(l=>l.id===loan.requestId).repayments.length,2);
+ assert.equal(loans.find(l=>l.id===debt.requestId).remainingCents,8000);
+ assert.equal(f.read('entry').loans.some(l=>l.id===loan.requestId),false);
+});
+test('V1 : interruption avant/après append, reprise du même reçu et absence de demi-transfert',()=>{
+ let interruptBefore=false,interruptAfter=false;
+ const f=functionalV1({
+  failAppend:(name,row)=>name==='rec_finance_commits' && row[0]==='before-fixture' && !interruptBefore && (interruptBefore=true),
+  afterAppend:(name,row)=>{if(name==='rec_finance_commits' && row[0]==='after-fixture' && !interruptAfter){interruptAfter=true;throw Error('INTERRUPTED');}}
+ });
+ f.configure({seed:true});
+ const tx=treasury('exchange','out',100,'cash-eur',{destinationId:'cash-dzd',destinationAmount:25000});
+ const before=f.writeBody(tx,undefined,'before-fixture');
+ assert.equal(f.write(before).ok,false);
+ assert.equal(f.read('bank').history.length,0);
+ assert.equal(f.write(before).ok,true);
+ const after=f.writeBody(tx,undefined,'after-fixture');
+ assert.equal(f.write(after).ok,false);
+ assert.equal(f.write(after).replayed,true);
+ assert.equal(f.write({...after,transaction:{...tx,amount:90}}).error,'IDEMPOTENCY_CONFLICT');
+ assert.equal(signed(f.r,after,'manager',{actor:{id:randomUUID(),role:'manager',authVersion:1}}).error,'IDEMPOTENCY_CONFLICT');
+ assert.equal(f.read('bank').history.length,4);
+ assert.equal(f.r.tables.rec_finance_commits.length,4);
+});
+test('V1 : reprend l’initialisation interrompue entre la création de la feuille et son en-tête',()=>{
+ let interrupted=false;
+ const f=functionalV1({failAppend:(name,row)=>name==='rec_finance_commits' && row[0]==='request_id' && !interrupted && (interrupted=true)});
+ const requestId=randomUUID();
+ assert.equal(f.configure({seed:true},0,requestId).ok,false);
+ assert.equal(f.r.tables.rec_finance_commits.length,0);
+ assert.equal(f.configure({seed:true},0,requestId).ok,true);
+ assert.equal(f.r.tables.rec_finance_commits.length,2);
+});
+
+test('V1 : le registre de trésorerie est obligatoire après configuration, même sans scope',()=>{
+ const f=functionalV1();
+ const preview=()=>signed(f.r,{action:'finance.preview',transaction:tx},'manager');
+ assert.equal(preview().ok,true);
+ assert.equal(f.configure({seed:true}).ok,true);
+ assert.equal(preview().error,'INVALID_ACCOUNT');
+ assert.equal(signed(f.r,{action:'finance.preview',transaction:{...tx,accountId:'cash-dzd'}},'manager').ok,true);
+});
+
+test('V1 : le reclassement du catalogue ne change pas la nature historique des cautions',()=>{
+ const f=functionalV1();
+ const cat={id:'depot-custom-deposit',activity:'depot',label:'Caution fictive',behavior:'deposit',subcategories:[]};
+ assert.equal(f.configure({category:cat}).ok,true);
+ const draft={...tx,category:cat.id,period:undefined};
+ const p=signed(f.r,{action:'finance.preview',transaction:draft},'manager');
+ assert.equal(p.ok,true);
+ assert.equal(f.write({action:'finance.write',transaction:draft,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()}).ok,true);
+ assert.equal(f.configure({category:{...cat,behavior:''}}).ok,true);
+ assert.equal(f.read('summary').transactions[0].financialClass,'deposit');
+});

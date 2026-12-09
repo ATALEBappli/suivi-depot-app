@@ -16,7 +16,7 @@ export function runtime({properties={}, data, failAppend, afterAppend,signedTran
   const book={getId:()=>props.REC_SPREADSHEET_ID,getSheetByName:name=>tables[name]?sheet(name):null,
     insertSheet(name){if(tables[name])throw Error('EXISTS');writes.push('create:'+name);tables[name]=[];return sheet(name);}};
   const api=vm.createContext({console,PropertiesService:{getScriptProperties:()=>({getProperty:k=>props[k]})},
-    SpreadsheetApp:{openById:()=>book},Session:{getActiveUser:()=>({getEmail:()=>actor})},
+    SpreadsheetApp:{openById:()=>book,flush(){}},Session:{getActiveUser:()=>({getEmail:()=>actor})},
     Utilities:{DigestAlgorithm:{SHA_256:'sha256'},Charset:{UTF_8:'utf8'},computeDigest:(algorithm,source)=>[...createHash(algorithm).update(source).digest()],base64EncodeWebSafe:bytes=>Buffer.from(bytes).toString('base64').replaceAll('+','-').replaceAll('/','_'),formatDate:d=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Paris'}).format(d),getUuid:()=>`uuid-${++uuid}`},LockService:{getScriptLock:()=>({waitLock(){if(locked)throw Error('LOCKED');locked=true;},releaseLock(){locked=false;}})},
     HtmlService:{createHtmlOutputFromFile:file=>({htmlFile:file,setTitle(title){this.title=title;return this;}})},
     ContentService:{MimeType:{JSON:'json',JAVASCRIPT:'js',TEXT:'text'},createTextOutput:text=>({text,setMimeType(){return this;}})}});

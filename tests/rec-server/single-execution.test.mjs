@@ -381,3 +381,49 @@ test('la preuve supplémentaire ne réduit pas le budget du corps métier v7',as
   assert.deepEqual(r.execute(sign({...request,nonce:random(),request:{...request.request,padding:request.request.padding+'a'}})),
     {ok:false,error:'FORBIDDEN'});
 });
+
+test('V1 : projections ciblées et échange en une exécution par requête',async t=>{
+ const r=fake(),{call}=connect(r);
+ const snapshot=()=>({...r.metrics});
+ const measure=async body=>{
+  const before=snapshot(), result=await call(body);
+  assert.equal(result.ok,true,JSON.stringify(result));
+  const stats=Object.fromEntries(Object.keys(before).map(k=>[k,r.metrics[k]-before[k]]));
+  assert.equal(stats.executions,1);
+  assert.equal(stats.opens,1);
+  return {result,stats};
+ };
+ const legacy={action:'finance.read',multisite:true};
+ const baseRent=await preview(call);
+ assert.equal((await call(write(baseRent))).ok,true);
+ const previous=await measure(legacy);
+ const entry=await measure({...legacy,scope:'entry'});
+ const settings=await measure({...legacy,scope:'settings'});
+ assert.equal(entry.result.rentals.length,previous.result.rentals.length);
+ assert.equal(entry.result.transactions.length,0);
+ assert.equal(settings.result.rentals,undefined);
+ const seeded=await call({action:'finance.configure',scope:'settings',seed:true,requestId:'v1-seed-fictif',
+  expectedRevision:settings.result.revision});
+ assert.equal(seeded.ok,true);
+ const transaction={type:'exchange',direction:'out',operationDate:'2026-11-20',accountId:'cash-eur',
+  destinationId:'cash-dzd',amount:20,destinationAmount:5000,fee:2};
+ const exchange=await measure({action:'finance.preview',scope:'entry',multisite:true,transaction});
+ const beforeRows=r.tables.rec_finance_commits.length;
+ const commit=await measure({...write(exchange.result,transaction,'v1-change-fictif'),scope:'entry',multisite:true});
+ assert.equal(r.tables.rec_finance_commits.length,beforeRows+1);
+ const replay=await measure({...write(exchange.result,transaction,'v1-change-fictif'),scope:'entry',multisite:true});
+ assert.equal(replay.result.replayed,true);
+ assert.equal(r.tables.rec_finance_commits.length,beforeRows+1);
+ const bank=await measure({...legacy,scope:'bank'});
+ const loanPage=await measure({...legacy,scope:'loans'});
+ const summary=await measure({...legacy,scope:'summary'});
+ assert.equal(bank.result.history.length,2);
+ assert.equal(bank.result.transactions,undefined);
+ assert.ok(bank.stats.reads<previous.stats.reads);
+ assert.equal(loanPage.result.loans.length,0);
+ assert.equal(loanPage.result.rentals,undefined);
+ assert.equal(summary.result.transactions.find(t=>t.type==='exchange').financialClass,'transfer');
+ assert.equal(summary.result.transactions.find(t=>t.type==='exchange').feeCents,200);
+ t.diagnostic(JSON.stringify(Object.fromEntries(Object.entries({previous,entry,settings,exchange,commit,bank,loanPage,summary})
+  .map(([k,item])=>[k,item.stats]))));
+});
