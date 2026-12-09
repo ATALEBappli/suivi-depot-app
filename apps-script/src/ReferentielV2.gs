@@ -276,6 +276,7 @@ var RecFinance=(function(){
  const identity=v=>typeof v==='string' && /^[a-z][a-z0-9_-]{1,49}$/.test(v);
  const behavior=c=>c.behavior || ({loyer:'rent',caution:'deposit'})[c.id] || '';
  const validSense=v=>['in','out','both'].includes(v);
+ const frequencies=['once','monthly','bimonthly','quarterly','semiannual','annual'];
  const subLabel=v=>typeof v==='string'?v:v?.label;
  function catalog(value,activityList=activities,strict=true,maxCategories=100){
   ensure(Array.isArray(value) && value.length>0 && value.length<=maxCategories,'INVALID_CATALOG');
@@ -297,20 +298,29 @@ var RecFinance=(function(){
     ensure(identity(s.id) && !subIds.has(s.id) && typeof s.active==='boolean' && validSense(s.sense) && Number.isSafeInteger(s.order),'INVALID_CATALOG');
     subIds.add(s.id);
     const legacyLabel=s.legacyLabel===undefined?undefined:text(s.legacyLabel,80);
-    return {id:s.id,label,active:s.active,sense:s.sense,order:s.order,...(legacyLabel?{legacyLabel}:{})};
+    ensure(s.frequency===undefined || c.rule==='periodic' && frequencies.includes(s.frequency),'INVALID_CATALOG');
+    return {id:s.id,label,active:s.active,sense:s.sense,order:s.order,...(legacyLabel?{legacyLabel}:{}),
+     ...(s.frequency===undefined?{}:{frequency:s.frequency})};
    });
    ensure((c.active===undefined || typeof c.active==='boolean') && (c.sense===undefined || validSense(c.sense)) &&
     (c.order===undefined || Number.isSafeInteger(c.order)),'INVALID_CATALOG');
+   ensure(c.rule===undefined || ['ordinary','gift','periodic','misc','work'].includes(c.rule),'INVALID_CATALOG');
+   ensure(c.rule==='periodic'?frequencies.includes(c.frequency):c.frequency===undefined,'INVALID_CATALOG');
    return {id:c.id,activity:c.activity,label,subcategories,
+    ...(c.rule===undefined?{}:{rule:c.rule}),...(c.frequency===undefined?{}:{frequency:c.frequency}),
     ...(c.active===undefined?{}:{active:c.active}),...(c.sense===undefined?{}:{sense:c.sense}),
     ...(c.order===undefined?{}:{order:c.order}),...(c.behavior===undefined?{}:{behavior:c.behavior})};
   });
  }
  function activity(input,sites,current){
-  ensure(input && identity(input.id) && !activities.some(a=>a.id===input.id) &&
-   sites.some(s=>s.id===input.siteId && (s.actif || current?.siteId===s.id)) &&
-   (!current || input.siteId===current.siteId),'INVALID_CATALOG');
-  return {id:input.id,label:text(input.label,80),siteId:input.siteId,rental:true};
+  const rental=input?.rental ?? true,siteId=input?.siteId || null;
+  ensure(input && identity(input.id) && !['bank','loan','treasury'].includes(input.id) &&
+   !activities.some(a=>a.id===input.id) && typeof rental==='boolean' &&
+   (input.siteRequired===undefined || typeof input.siteRequired==='boolean') &&
+   (siteId?sites.some(s=>s.id===siteId && (s.actif || current?.siteId===siteId)):!rental) &&
+   (!current || siteId===(current.siteId || null) && rental===current.rental),'INVALID_CATALOG');
+  return {id:input.id,label:text(input.label,80),...(siteId?{siteId}:{}),rental,
+   ...(input.siteRequired===undefined?{}:{siteRequired:input.siteRequired})};
  }
  function transaction(input,categories,units,activityList=activities,sites=[],allowLegacySiteless=false){
   ensure(input && typeof input==='object' && !Array.isArray(input),'INVALID_FINANCE');

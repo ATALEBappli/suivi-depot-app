@@ -118,9 +118,11 @@ try{
       await page.locator('#login-form [name=username]').fill(username);
       await page.locator('#login-form [name=password]').fill(password);
       await click('Se connecter');
-      try{await page.getByText('Entrées :',{exact:false}).waitFor({timeout:10000});}
+      try{await page.getByRole('heading',{name:'Recettes et dépenses de la sélection'}).waitFor({timeout:10000});}
       catch(error){throw new Error('Connexion de recette · '+await page.locator('#notice').textContent()+' · '+errors.join(', '),{cause:error});}
       assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0);
+      assert.deepEqual(await page.locator('#nav button').allTextContents(),
+       ['Synthèse','Saisie','Biens et locataires','Banque','Prêts et emprunts','Paramétrage']);
       await click('Biens et locataires');
       await page.getByText('Locataires · 1',{exact:true}).waitFor();
       assert.equal(await page.getByRole('button',{name:'Biens et locataires',exact:true}).getAttribute('aria-current'),'page');
@@ -209,7 +211,7 @@ try{
       assert.equal(attempts.length,2);assert.equal(attempts[0],attempts[1]);
       assert.equal(r.api._recFinanceState_(false).transactions.length,1);
       await field('filterSite').selectOption('headm');
-      await page.getByText(/Entrées : 18.100 DA/).waitFor();
+      await page.getByText(/Recettes 18\s?100(,00)?\s*DZD/).waitFor();
       let releaseV1;
       holdV1=new Promise(resolve=>{releaseV1=resolve;});
       const delayedRequest=request=>new URL(request.url()).pathname==='/local/api' && request.postDataJSON()?.source==='v1';
@@ -220,17 +222,94 @@ try{
        await v1Started;
        const beforeCachedReturn=businessReads.length;
        await field('source').selectOption('v2');
-       await page.getByText(/Entrées : 18.100 DA/).waitFor();
+       await page.getByText(/Recettes 18\s?100(,00)?\s*DZD/).waitFor();
        assert.equal(businessReads.length,beforeCachedReturn);
       }finally{releaseV1();}
       await (await v1Finished).finished();
-      await page.getByText(/Entrées : 18.100 DA/).waitFor();
+      await page.getByText(/Recettes 18\s?100(,00)?\s*DZD/).waitFor();
       await field('source').selectOption('v1');
-      await page.getByText(/Entrées : 1.?000 DA/).waitFor();
+      await page.getByText(/Recettes 1\s?000(,00)?\s*DZD/).waitFor();
       assert.equal(JSON.stringify(r.tables.transactions),legacy);
       assert.equal(await fits(),true);
+      await click('Paramétrage');
+      await click('Trésorerie et références');
+      await page.getByText('Simuler la préconfiguration V1').click();
+      await click('Préparer l’application en REC');
+      await click('Enregistrer');
+      await page.getByText('Aucune création proposée.').waitFor();
+      await click('Banque');
+      await page.getByText('Soldes calculés à ce jour').waitFor();
+      assert.equal(await page.locator('#view tbody tr').count(),9);
+      assert.equal(await page.getByRole('button',{name:'Banque',exact:true}).getAttribute('aria-current'),'page');
+      await field('owner').selectOption('mother');
+      await page.waitForFunction(()=>document.querySelectorAll('#view tbody tr').length===4);
+      assert.equal(await fits(),true);
+      await shot('banque');
+
+      async function record(){
+       await click('Prévisualiser');
+       await page.getByRole('heading',{name:'Prévisualisation — TEST REC'}).waitFor();
+       await click('Confirmer l’enregistrement de TEST');
+       await page.getByText('Opération de test enregistrée.').waitFor();
+      }
+      await click('Saisie');
+      await field('direction').selectOption('out');
+      await field('activity').selectOption('bank');
+      await field('category').selectOption('exchange');
+      await field('accountId').selectOption('cash-eur');
+      await field('destinationId').selectOption('cash-dzd');
+      await field('amount').fill('10');
+      await field('destinationAmount').fill('2500');
+      await field('fee').fill('1');
+      assert.equal(await field('payment').isVisible(),false);
+      await shot('echange');
+      await record();
+      await page.getByText(/Dépenses 1,00\s*€/).waitFor();
+      await click('Saisie');
+      await field('direction').selectOption('out');
+      await field('activity').selectOption('charges');
+      await field('category').selectOption('sonelgaz');
+      await field('siteId').selectOption('headm');
+      await field('accountId').selectOption('cash-dzd');
+      await field('chargePeriod').selectOption('4');
+      await field('meterLabel').fill('Référence fictive');
+      await field('amount').fill('500');
+      assert.equal(await field('beneficiary').isVisible(),false);
+      assert.equal(await field('chargeYear').isVisible(),true);
+      assert.equal(await fits(),true);
+      await shot('charge-periodique');
+      await record();
+
+      await click('Saisie');
+      await field('direction').selectOption('out');
+      await field('activity').selectOption('loan');
+      await field('category').selectOption('loanGranted');
+      await field('accountId').selectOption('cash-eur');
+      await field('person').fill('Personne fictive');
+      await field('amount').fill('50');
+      await record();
+      await click('Saisie');
+      await field('direction').selectOption('in');
+      await field('activity').selectOption('loan');
+      await field('category').selectOption('loanRepaid');
+      await field('accountId').selectOption('cash-eur');
+      await field('loanId').selectOption({index:1});
+      await field('amount').fill('20');
+      await record();
+      await click('Prêts et emprunts');
+      await page.getByText('Personne fictive · Prêt accordé · En cours').click();
+      await page.getByText(/Restant 30,00/).waitFor();
+      assert.equal(await fits(),true);
+      await shot('prets-emprunts');
+      await click('Synthèse');
+      await page.getByRole('heading',{name:'Trésorerie et capital restant à ce jour'}).waitFor();
+      await page.getByText(/Recettes 18\s?100(,00)?\s*DZD.*Dépenses 500(,00)?\s*DZD/).waitFor();
+      await page.getByText(/Recettes 0,00\s*€.*Dépenses 1,00\s*€/).waitFor();
+      assert.equal(await fits(),true);
+      await shot('synthese-v1');
+      assert.equal(JSON.stringify(r.tables.transactions),legacy);
       assert.deepEqual(errors,[]);
-      console.log(`OK ${name} ${width}px — navigation, gestion, catalogue, saisie, reprise et sources séparées`);
+      console.log(`OK ${name} ${width}px — gestion locative, catalogue, reprise, sources séparées, préconfiguration, change, charge et remboursement`);
      }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
     }finally{await context.close();}
    }
