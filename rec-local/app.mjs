@@ -640,8 +640,7 @@ function renderFinancialTotals(parent,data,transactions){
    if(t.feeCents)add(currency,'out',t.feeCents,['Sans site','Banque','Frais de change']);
    continue;
   }
-  if(t.category==='caution' || t.category==='headm-caution' || t.financialClass==='deposit' ||
-   data.categories?.some(c=>c.id===t.category && c.behavior==='deposit'))continue;
+  if(t.financialClass==='deposit' || !t.financialClass && ['caution','headm-caution'].includes(t.category))continue;
   if(!Number.isFinite(t.amount) || !['in','out'].includes(t.direction))continue;
   add(currency,t.direction,Math.round(t.amount*100),[
    t.siteId?siteName(data.sites,t.siteId):t.siteStatus==='none'?'Sans site':'Site non déterminé',

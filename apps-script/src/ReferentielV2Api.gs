@@ -283,8 +283,13 @@ function _recFinanceState_(create,context){
    for(const record of event.records)records.set(record.id,record);
    customActivities.push(...(event.activities ?? []));
    categories.push(...event.categories);
-  }else if(event.kind==='transaction')transactions.push({...event.transaction,requestId:r[0],createdAt:r[2],
-   categoryLabel:event.transaction.categoryLabel || categories.find(c=>c.id===event.transaction.category)?.label});else throw Error('INVALID_FINANCE_SCHEMA');});
+  }else if(event.kind==='transaction'){
+   const t=event.transaction;
+   const category=categories.find(c=>c.id===t.category) ?? RecFinance.headmCategories.find(c=>c.id===t.category);
+   const financialClass=t.financialClass || (t.type?'principal':
+    RecFinance.behavior(category ?? {id:t.category})==='deposit'?'deposit':t.direction==='in'?'revenue':'expense');
+   transactions.push({...t,financialClass,requestId:r[0],createdAt:r[2],categoryLabel:t.categoryLabel || category?.label});
+  }else throw Error('INVALID_FINANCE_SCHEMA');});
  const activityList=[...RecFinance.activities,...customActivities];
  categories=_recCompleteCatalog_(categories,activityList,false,Infinity);
  return {sheet,rows,categories,activityList,transactions,records,revision:rows.length};
@@ -411,11 +416,8 @@ function _recFinance_(body,context){
    const activities=modern?state.activityList:state.activityList.filter(a=>['depot','headm','charges','famille'].includes(a.id));
    const categories=modern?state.categories:state.categories.filter(c=>c.active!==false && activities.some(a=>a.id===c.activity))
     .map(c=>({...c,subcategories:c.subcategories.filter(s=>typeof s==='string' || s.active).map(s=>s.label ?? s)}));
-   return {ok:true,environment:'REC',testOnly:true,revision:state.revision,activities,sites,categories,defaultCategories:RecFinance.defaults,...v1,transactions:transactions.map(t=>{
+   return {ok:true,environment:'REC',testOnly:true,revision:state.revision,activities,sites,categories,defaultCategories:RecFinance.defaults,...v1,transactions:transactions.map(({financialClass,...t})=>{
    const fixedSite=state.activityList.find(a=>a.id===t.activity)?.siteId;
-   const financialClass=t.financialClass || (t.type?'principal':
-     RecFinance.behavior(state.categories.find(c=>c.id===t.category) ?? {id:t.category})==='deposit'?'deposit':
-     t.direction==='in'?'revenue':'expense');
    return {...t,...(projected?{financialClass}:{}),id:'v2:'+t.requestId,source:'v2',siteId:t.siteId ?? fixedSite ?? null,
     siteStatus:t.siteId || fixedSite?'known':Object.hasOwn(t,'siteId')?'none':'unknown'};
   }),...(scope==='summary' || scope==='settings'?{}:{rentals:_recFinanceRentals_(ref.state,context).filter(u=>modern || u.siteId==='depot')}),
@@ -522,7 +524,7 @@ function _recFinance_(body,context){
   }
   const transaction=RecFinance.transaction(standard,state.categories,eligible,state.activityList,sites,allowLegacySiteless);
   if(body.scope==='entry')transaction.financialClass=behavior==='deposit'?'deposit':transaction.direction==='in'?'revenue':'expense';
-  _recV1Enrich_(transaction,draft,state,ref.state,category,body.scope==='entry' && [...state.records.values()].some(r=>r.kind==='account'));
+  _recV1Enrich_(transaction,draft,state,ref.state,category,[...state.records.values()].some(r=>r.kind==='account'));
   _recV1Assert_(!behavior || !transaction.currency || transaction.currency==='DZD','INVALID_ACCOUNT');
   const siteOf=t=>t.siteId ?? state.activityList.find(a=>a.id===t.activity)?.siteId;
   const stableBienId=id=>id && !id.startsWith('legacy-depot-');

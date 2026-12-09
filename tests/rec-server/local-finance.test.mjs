@@ -473,3 +473,24 @@ test('V1 : reprend l’initialisation interrompue entre la création de la feuil
  assert.equal(f.configure({seed:true},0,requestId).ok,true);
  assert.equal(f.r.tables.rec_finance_commits.length,2);
 });
+
+test('V1 : le registre de trésorerie est obligatoire après configuration, même sans scope',()=>{
+ const f=functionalV1();
+ const preview=()=>signed(f.r,{action:'finance.preview',transaction:tx},'manager');
+ assert.equal(preview().ok,true);
+ assert.equal(f.configure({seed:true}).ok,true);
+ assert.equal(preview().error,'INVALID_ACCOUNT');
+ assert.equal(signed(f.r,{action:'finance.preview',transaction:{...tx,accountId:'cash-dzd'}},'manager').ok,true);
+});
+
+test('V1 : le reclassement du catalogue ne change pas la nature historique des cautions',()=>{
+ const f=functionalV1();
+ const cat={id:'depot-custom-deposit',activity:'depot',label:'Caution fictive',behavior:'deposit',subcategories:[]};
+ assert.equal(f.configure({category:cat}).ok,true);
+ const draft={...tx,category:cat.id,period:undefined};
+ const p=signed(f.r,{action:'finance.preview',transaction:draft},'manager');
+ assert.equal(p.ok,true);
+ assert.equal(f.write({action:'finance.write',transaction:draft,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()}).ok,true);
+ assert.equal(f.configure({category:{...cat,behavior:''}}).ok,true);
+ assert.equal(f.read('summary').transactions[0].financialClass,'deposit');
+});
