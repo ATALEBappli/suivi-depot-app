@@ -22,7 +22,7 @@ test('edge REC transmet toujours son propre état backend au DO, jamais celui du
  assert.deepEqual(observed,['true','false']);
 });
 export function memory(){const values=new Map();let chain=Promise.resolve();const tx={get:async k=>structuredClone(values.get(k)),put:async(k,v)=>values.set(k,structuredClone(v)),delete:async k=>values.delete(k),list:async({prefix})=>new Map([...values].filter(([k])=>k.startsWith(prefix)).map(([k,v])=>[k,structuredClone(v)]))};return {...tx,values,transaction:fn=>{const r=chain.then(()=>fn(tx));chain=r.catch(()=>{});return r;},getAlarm:async()=>null,setAlarm:async()=>{}};}
-function setup(){let time=Date.now();const storage=memory(),env={APP_ENV:'REC',REC_SERVER_URL:origin,REC_BACKEND_ENABLED:'false',REC_AUTH_MODE:'local',REC_BOOTSTRAP_ADMIN:JSON.stringify({id:randomUUID(),username:'admin-test',role:'admin',password:record})},handler=localApplication(env,storage,{now:()=>time});return {storage,env,handler,advance:()=>{time+=900001;}};}
+function setup(){let time=Date.now();const storage=memory(),env={APP_ENV:'REC',REC_SERVER_URL:origin,REC_BACKEND_ENABLED:'false',REC_AUTH_MODE:'local',REC_BOOTSTRAP_ADMIN:JSON.stringify({id:randomUUID(),username:'admin-test',role:'admin',password:record})},handler=localApplication(env,storage,{now:()=>time});return {storage,env,handler,advance:(ms=900001)=>{time+=ms;}};}
 async function post(s,path,body={},session,patch={}){const r=await s.handler(new Request(origin+'/local/'+path,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',...(session?{Cookie:session.cookie,'X-REC-CSRF':session.csrf}:{}),...patch},body:JSON.stringify(body)}));return {status:r.status,...await r.json(),cookie:r.headers.get('set-cookie')?.split(';')[0],headers:r.headers};}
 async function login(s,username='admin-test',pass=password){return post(s,'login',{username,password:pass});}
 test('PBKDF2 WebCrypto 600k, sels uniques, entrée stricte, compatibilité Node et aucun clair',async()=>{const b=await passwordRecord(password);assert.equal(passwordPolicy.iterations,600000);assert.notEqual(b.salt,record.salt);assert.equal(await verifyPassword(password,b),true);assert.equal(await verifyPassword('incorrect',b),false);assert.equal(await verifyPassword(password,null),false);assert.equal(JSON.stringify(b).includes(password),false);await assert.rejects(passwordRecord('short'),/INVALID_PASSWORD/);assert.equal(b.hash,pbkdf2Sync(password,Buffer.from(b.salt,'hex'),600000,32,'sha256').toString('hex'));});
@@ -31,7 +31,7 @@ test('repli Cloudflare PBKDF2 au-delà de 100k : HMAC natif identique au dériv�
  assert.equal(derivePasswordHmac(password,salt).toString('hex'),record.hash);
  assert.notEqual(derivePasswordHmac('Fictitious invalid password',salt).toString('hex'),record.hash);
 });
-test('initialisation privée, anonymat, session HttpOnly, CSRF, backend désactivé, expiration et logout',async()=>{const s=setup();const anonymous=await post(s,'api',{action:'rec.status'});assert.equal(anonymous.error,'SESSION_REQUIRED');const l=await login(s);assert.equal(l.ok,true);assert.match(l.headers.get('set-cookie'),/Secure; HttpOnly; SameSite=Strict/);assert.equal(l.user.role,'admin');assert.equal(JSON.stringify(l).includes(record.hash),false);assert.equal((await post(s,'api',{action:'rec.status'},l)).error,'REC_BACKEND_DISABLED');assert.equal((await post(s,'api',{action:'rec.status'},l,{'X-REC-CSRF':'bad'})).error,'FORBIDDEN');assert.equal((await post(s,'api',{action:'rec.status'},l,{Origin:'https://evil.invalid'})).error,'FORBIDDEN');assert.equal((await post(s,'api',{action:'rec.localStatus'},l)).backendEnabled,false);await post(s,'logout',{},l);assert.equal((await post(s,'api',{},l)).error,'SESSION_REQUIRED');const next=await login(s);s.advance();assert.equal((await post(s,'api',{},next)).error,'SESSION_REQUIRED');await cleanupLocal(s.storage,()=>Date.now()+1000000);assert.equal((await s.storage.list({prefix:'local:session:'})).size,0);assert.equal(JSON.stringify([...s.storage.values]).includes(password),false);});
+test('initialisation privée, anonymat, session HttpOnly, CSRF, backend désactivé, expiration et logout',async()=>{const s=setup();const anonymous=await post(s,'api',{action:'rec.status'});assert.equal(anonymous.error,'SESSION_REQUIRED');const l=await login(s);assert.equal(l.ok,true);assert.match(l.headers.get('set-cookie'),/Secure; HttpOnly; SameSite=Strict/);assert.equal(l.user.role,'admin');assert.equal(JSON.stringify(l).includes(record.hash),false);assert.equal((await post(s,'api',{action:'rec.status'},l)).error,'REC_BACKEND_DISABLED');assert.equal((await post(s,'api',{action:'rec.status'},l,{'X-REC-CSRF':'bad'})).error,'FORBIDDEN');assert.equal((await post(s,'api',{action:'rec.status'},l,{Origin:'https://evil.invalid'})).error,'FORBIDDEN');assert.equal((await post(s,'api',{action:'rec.localStatus'},l)).backendEnabled,false);await post(s,'logout',{},l);assert.equal((await post(s,'api',{},l)).error,'SESSION_REQUIRED');const next=await login(s);s.advance(7200001);assert.equal((await post(s,'api',{},next)).error,'SESSION_REQUIRED');await cleanupLocal(s.storage,()=>Date.now()+7300000);assert.equal((await s.storage.list({prefix:'local:session:'})).size,0);assert.equal(JSON.stringify([...s.storage.values]).includes(password),false);});
 test('échecs génériques et limite par identifiant ; aucune inscription ni admin par défaut',async()=>{const s=setup();for(let i=0;i<5;i++)assert.equal((await login(s,'absent','incorrect')).error,'AUTH_FAILED');assert.equal((await login(s,'absent')).status,429);s.advance();assert.equal((await login(s,'absent')).status,401);const e={...s.env};delete e.REC_BOOTSTRAP_ADMIN;const handler=localApplication(e,memory());const state=await (await handler(new Request(origin+'/local/session'))).json();assert.equal(state.bootstrapRequired,true);assert.equal(state.user,null);assert.equal((await handler(new Request(origin+'/local/signup'))).status,404);});
 test('initialisation iPhone à jeton privé Cloudflare : usage unique, serveur uniquement, aucun compte Google',async()=>{
  const s=setup();delete s.env.REC_BOOTSTRAP_ADMIN;s.env.REC_BOOTSTRAP_SETUP_TOKEN='a'.repeat(43);
@@ -142,7 +142,52 @@ test('route Worker locale : la session et le CSRF précèdent le seul POST v3',a
  assert.equal((await post(s,'api',body,session)).error,'SESSION_REQUIRED');
  const expiring=await login(s);
  assert.equal(expiring.ok,true);
- s.advance();
+ s.advance(7200001);
  assert.equal((await post(s,'api',body,expiring)).error,'SESSION_REQUIRED');
  assert.equal(calls.length,1);
+});
+
+test('EVO-009 : lecture passive, deux heures glissantes et limite absolue après activité',async()=>{
+ const hour=3600000, s=setup();
+ const l=await login(s);
+ assert.equal(l.absoluteExpiresAt-l.expiresAt,22*hour);
+ assert.match(l.headers.get('set-cookie'),/Max-Age=7200/);
+ s.advance(hour+5000);
+ const passive=await (await s.handler(new Request(origin+'/local/session',{headers:{Cookie:l.cookie}}))).json();
+ assert.equal(passive.expiresAt,l.expiresAt);
+ assert.equal((await post(s,'session',{activity:true},l,{'X-REC-CSRF':'bad'})).error,'FORBIDDEN');
+ const refreshed=await post(s,'session',{activity:true},l);
+ assert.equal(refreshed.expiresAt,l.expiresAt+hour+5000);
+ s.advance(hour);
+ assert.equal((await post(s,'api',{action:'rec.localStatus'},l)).ok,true);
+ for(let i=2;i<24;i++){
+  const result=await post(s,'session',{activity:true},l);
+  assert.equal(result.ok,true);
+  assert.ok(result.expiresAt<=l.absoluteExpiresAt);
+  s.advance(hour);
+ }
+ assert.equal((await post(s,'session',{activity:true},l)).error,'SESSION_REQUIRED');
+});
+
+test('EVO-003 et ANO-001 : création normalisée, mot de passe sensible à la casse, édition avec identité stable',async()=>{
+ const s=setup(), admin=await login(s);
+ const base={action:'create',username:' Abid ',displayName:'Personne fictive',role:'reader',active:true,password:'Fictif12',currentPassword:password};
+ assert.equal((await post(s,'users',{...base,password:'court12'},admin)).error,'INVALID_PASSWORD');
+ assert.equal((await post(s,'users',base,admin)).ok,true);
+ assert.equal((await post(s,'users',{...base,username:'ABID'},admin)).error,'DUPLICATE_USERNAME');
+ assert.equal((await post(s,'users',{...base,username:'autre-admin',role:'admin'},admin)).error,'INVALID_PASSWORD');
+ const reader=await login(s,' ABID ','Fictif12');
+ assert.equal(reader.user.username,'abid');
+ assert.equal(reader.user.displayName,'Personne fictive');
+ assert.equal((await login(s,'abid','fictif12')).error,'AUTH_FAILED');
+ const update={action:'update',id:reader.user.id,version:reader.user.version,username:' Abid-REC ',role:'manager',active:true,currentPassword:password};
+ assert.equal((await post(s,'users',update,admin)).ok,true);
+ assert.equal((await post(s,'api',{action:'rec.localStatus'},reader)).error,'SESSION_REQUIRED');
+ s.advance();
+ assert.equal((await post(s,'users',update,admin)).error,'STALE_USER');
+ const renamed=await login(s,' ABID-rec ','Fictif12');
+ assert.equal(renamed.user.id,reader.user.id);
+ assert.equal(renamed.user.role,'manager');
+ assert.equal((await post(s,'password',{currentPassword:'Fictif12',password:'Changé12'},renamed)).ok,true);
+ assert.equal((await post(s,'session',{activity:true},renamed)).error,'SESSION_REQUIRED');
 });

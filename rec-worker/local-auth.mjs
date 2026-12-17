@@ -3,9 +3,17 @@ import {hash,equal,random,requireThat,frontendConfig} from '../rec-server/securi
 import {passwordRecord,verifyPassword,usernameInput,validPasswordRecord} from './passwords.mjs';
 import {bridge,authorized} from '../rec-server/bridge.mjs';
 const roles=['admin','manager','reader'],sessionCookie='__Host-rec_session';
-const safeUser=u=>({id:u.id,username:u.username,role:u.role,active:u.active,version:u.version});
+const sessionIdle=2*60*60*1000, sessionAbsolute=24*60*60*1000;
+const safeUser=u=>({id:u.id,username:u.username,role:u.role,active:u.active,version:u.version,...(u.displayName?{displayName:u.displayName}:{})});
+const sessionData=s=>({expiresAt:s.exp,absoluteExpiresAt:s.absoluteExp ?? s.exp});
+const usernameKey=value=>typeof value==='string'?value.trim().toLowerCase():'';
+function displayName(value){
+ if(value===undefined)return undefined;
+ requireThat(typeof value==='string' && value.length<=100 && !/[\u0000-\u001f\u007f]/.test(value),'INVALID_REQUEST');
+ return value.trim().replace(/ +/g,' ');
+}
 const headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"};
-const cookie=(token,maxAge=900)=>sessionCookie+'='+token+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age='+maxAge;
+const cookie=(token,maxAge=sessionIdle/1000)=>sessionCookie+'='+token+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age='+maxAge;
 const key=(area,value)=>'local:'+area+':'+hash(value);
 const fail=code=>{throw Error(code);};
 export function localApplication(env,storage,{now=Date.now,call}={}){
@@ -15,14 +23,14 @@ export function localApplication(env,storage,{now=Date.now,call}={}){
   if(await storage.get('local:initialized'))return true;
   if(!env.REC_BOOTSTRAP_ADMIN)return false;
   let u;try{u=JSON.parse(env.REC_BOOTSTRAP_ADMIN);}catch{return fail('PRIVATE_INITIALIZATION_REQUIRED');}
-  requireThat(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(u.id || '') && u.role==='admin' && validPasswordRecord(u.password),'PRIVATE_INITIALIZATION_REQUIRED');usernameInput(u.username);
+  requireThat(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(u.id || '') && u.role==='admin' && validPasswordRecord(u.password),'PRIVATE_INITIALIZATION_REQUIRED');u.username=usernameInput(u.username);
   await storage.transaction(async tx=>{if(await tx.get('local:initialized'))return;requireThat((await tx.list({prefix:'local:user:'})).size===0,'PRIVATE_INITIALIZATION_REQUIRED');await tx.put(key('user',u.username),{id:u.id,username:u.username,role:'admin',active:true,version:1,password:u.password});await tx.put('local:initialized',{schema:1});});return true;
  }
  const setupAvailable=()=>typeof env.REC_BOOTSTRAP_SETUP_TOKEN==='string' && /^[A-Za-z0-9_-]{43,128}$/.test(env.REC_BOOTSTRAP_SETUP_TOKEN);
  async function rate(name,limit){
   await storage.transaction(async tx=>{const k=key('rate',name),time=now();let r=await tx.get(k);if(!r || r.exp<=time)r={count:0,exp:time+900000};requireThat(r.count<limit,'LOGIN_RATE_LIMIT');await tx.put(k,{...r,count:r.count+1});});
  }
- async function prune(){for(const prefix of ['local:session:','local:rate:'])for(const[k,v]of await storage.list({prefix}))if(v.exp<=now())await storage.delete(k);}
+ async function prune(){await pruneLocal(storage,now);}
  async function session(request){
   const value=request.headers.get('Cookie')?.split(';').map(x=>x.trim()).find(x=>x.startsWith(sessionCookie+'='))?.slice(sessionCookie.length+1);
   if(!/^[A-Za-z0-9_-]{43}$/.test(value || ''))return;
@@ -53,7 +61,7 @@ export function localApplication(env,storage,{now=Date.now,call}={}){
    else requireThat(request.method==='POST' && request.headers.get('Origin')===cfg.origin && request.headers.get('Content-Type')?.split(';')[0]==='application/json','FORBIDDEN');
    const initialized=await initialize();
    let current=await session(request);
-   if(path==='/local/session' && request.method==='GET')return reply(200,{ok:true,user:current?safeUser(current.u):null,csrf:current?.s.csrf || null,bootstrapRequired:!initialized,bootstrapOnPhone:!initialized && setupAvailable(),backendEnabled:env.REC_BACKEND_ENABLED==='true'});
+   if(path==='/local/session' && request.method==='GET')return reply(200,{ok:true,user:current?safeUser(current.u):null,csrf:current?.s.csrf || null,bootstrapRequired:!initialized,bootstrapOnPhone:!initialized && setupAvailable(),backendEnabled:env.REC_BACKEND_ENABLED==='true',...(current?sessionData(current.s):{})});
    requireThat(request.method==='POST','FORBIDDEN');
    if(!['/local/login','/local/bootstrap'].includes(path))requireThat(current,'SESSION_REQUIRED');
    if(current && !['/local/login','/local/bootstrap'].includes(path))requireThat(request.headers.get('X-REC-CSRF')===current.s.csrf,'FORBIDDEN');
@@ -89,22 +97,38 @@ export function localApplication(env,storage,{now=Date.now,call}={}){
    if(path==='/local/login'){
     requireThat(length<=4096,'INVALID_REQUEST');await prune();
     await rate('global',30);await rate('ip:'+hash(request.headers.get('CF-Connecting-IP') || 'local'),10);
-    const username=typeof body.username==='string'?body.username.toLowerCase():'';
+    const username=usernameKey(body.username);
     await rate('name:'+hash(username),5);
     const u=/^[a-z0-9][a-z0-9._-]{2,63}$/.test(username)?await storage.get(key('user',username)):undefined;
     const valid=await verifyPassword(body.password,u?.password);requireThat(initialized && valid && u?.active,'AUTH_FAILED');
     const token=random(),csrf=random();requireThat((await storage.list({prefix:'local:session:'})).size<500,'LOGIN_RATE_LIMIT');
-    await storage.put(key('session',token),{userId:u.id,username:u.username,version:u.version,csrf,exp:now()+900000});
-    if(storage.setAlarm && !(await storage.getAlarm()))await storage.setAlarm(now()+60000);
-    return reply(200,{ok:true,user:safeUser(u),csrf},{'Set-Cookie':cookie(token)});
+    const time=now(), s={userId:u.id,username:u.username,version:u.version,csrf,exp:time+sessionIdle,absoluteExp:time+sessionAbsolute};
+    await storage.put(key('session',token),s);
+    if(storage.setAlarm && !(await storage.getAlarm()))await storage.setAlarm(now()+900000);
+    return reply(200,{ok:true,user:safeUser(u),csrf,...sessionData(s)},{'Set-Cookie':cookie(token)});
    }
    // Revalider après la lecture asynchrone du corps : un rôle peut avoir changé entre-temps.
    const fresh=await session(request);requireThat(fresh && fresh.u.id===current.u.id && fresh.u.version===current.u.version,'SESSION_REQUIRED');current=fresh;
    const {u,token}=current;
+   if(path==='/local/session'){
+    requireThat(body.activity===true && length<=128,'INVALID_REQUEST');
+    const k=key('session',token);
+    const s=await storage.transaction(async tx=>{
+     const prior=await tx.get(k), time=now();
+     const account=await tx.get(key('user',u.username));
+     requireThat(prior?.exp>time && account?.active && account.id===u.id && account.version===u.version,'SESSION_REQUIRED');
+     // Les anciennes sessions gardent leur échéance initiale à la transition.
+     const absoluteExp=prior.absoluteExp ?? prior.exp;
+     const next={...prior,absoluteExp,exp:Math.min(time+sessionIdle,absoluteExp)};
+     await tx.put(k,next);
+     return next;
+    });
+    return reply(200,{ok:true,...sessionData(s)},{'Set-Cookie':cookie(token,Math.floor((s.exp-now())/1000))});
+   }
    if(path==='/local/logout'){await storage.delete(key('session',token));return reply(200,{ok:true},{'Set-Cookie':cookie('',0)});}
    if(path==='/local/password'){
     await rate('reauth:'+u.id,5);
-    requireThat(length<=4096 && await verifyPassword(body.currentPassword,u.password),'AUTH_FAILED');const password=await passwordRecord(body.password);
+    requireThat(length<=4096 && await verifyPassword(body.currentPassword,u.password),'AUTH_FAILED');const password=await passwordRecord(body.password,u.role);
     await storage.transaction(async tx=>{const fresh=await tx.get(key('user',u.username));requireThat(fresh.version===u.version,'SESSION_REQUIRED');await tx.put(key('user',u.username),{...fresh,password,version:fresh.version+1});});
     return reply(200,{ok:true},{'Set-Cookie':cookie('',0)});
    }
@@ -112,15 +136,25 @@ export function localApplication(env,storage,{now=Date.now,call}={}){
     requireThat(u.role==='admin','FORBIDDEN');
     if(body.action==='list')return reply(200,{ok:true,users:[...(await storage.list({prefix:'local:user:'})).values()].map(safeUser)});
     await rate('reauth:'+u.id,5);
-    requireThat(body.action==='save' && length<=8192 && await verifyPassword(body.currentPassword,u.password),'AUTH_FAILED');
+    requireThat(['save','create','update'].includes(body.action) && length<=8192 && await verifyPassword(body.currentPassword,u.password),'AUTH_FAILED');
     const name=usernameInput(body.username);requireThat(roles.includes(body.role) && typeof body.active==='boolean','INVALID_REQUEST');
-    const password=body.password?await passwordRecord(body.password):null;
+    const nameForDisplay=displayName(body.displayName);
+    const password=body.password?await passwordRecord(body.password,body.role):null;
     await storage.transaction(async tx=>{
      const actor=await tx.get(key('user',u.username));requireThat(actor.active && actor.version===u.version && actor.role==='admin','SESSION_REQUIRED');
-     const previous=await tx.get(key('user',name)),users=[...(await tx.list({prefix:'local:user:'})).values()];
+     const users=[...(await tx.list({prefix:'local:user:'})).values()];
+     const match=users.find(x=>usernameKey(x.username)===name);
+     const previous=body.action==='update'?users.find(x=>x.id===body.id):body.action==='save'?match:null;
+     requireThat(body.action!=='update' || previous && previous.version===body.version,'STALE_USER');
+     requireThat(!match || match.id===previous?.id,'DUPLICATE_USERNAME');
      requireThat(previous || (password && users.length<100),'INVALID_REQUEST');
      if(previous?.active && previous.role==='admin' && (!body.active || body.role!=='admin'))requireThat(users.some(x=>x.id!==previous.id && x.active && x.role==='admin'),'LAST_ADMIN');
-     await tx.put(key('user',name),{id:previous?.id || randomUUID(),username:name,role:body.role,active:body.active,version:(previous?.version || 0)+1,password:password || previous.password});
+     requireThat(body.role!=='admin' || !previous || previous.role==='admin' || password,'INVALID_PASSWORD');
+     const sensitive=!previous || password || name!==previous.username || body.role!==previous.role || body.active!==previous.active;
+     if(previous && previous.username!==name)await tx.delete(key('user',previous.username));
+     await tx.put(key('user',name),{id:previous?.id || randomUUID(),username:name,role:body.role,active:body.active,
+      version:(previous?.version ?? 0)+(sensitive?1:0),password:password || previous.password,
+      displayName:nameForDisplay ?? previous?.displayName ?? ''});
     });return reply(200,{ok:true});
    }
    if(path==='/local/api'){
@@ -131,9 +165,25 @@ export function localApplication(env,storage,{now=Date.now,call}={}){
   }catch(e){
    const diagnostic=['BOOTSTRAP_RATE_UNAVAILABLE','BOOTSTRAP_TOKEN_CHECK_FAILED','BOOTSTRAP_CRYPTO_UNAVAILABLE','BOOTSTRAP_STORAGE_UNAVAILABLE'];
    const gateway=['REC_BACKEND_CONFIGURATION_INVALID','REC_GATEWAY_CONNECTION_FAILED','REC_GATEWAY_REDIRECT_REFUSED','REC_GATEWAY_REDIRECT_INVALID','REC_GATEWAY_FETCH_FAILED','REC_GATEWAY_POST_FAILED','REC_GATEWAY_REDIRECT_FETCH_FAILED','REC_GATEWAY_SIGNING_FAILED','REC_GATEWAY_INVALID_JSON','REC_GATEWAY_INVALID_ENVELOPE','REC_GATEWAY_SIGNATURE_INVALID','REC_GATEWAY_NONCE_INVALID','REC_GATEWAY_TARGET_INVALID','REC_GATEWAY_UNAVAILABLE'];
-   const allowed=['FORBIDDEN','SESSION_REQUIRED','AUTH_FAILED','LOGIN_RATE_LIMIT','INVALID_PASSWORD','INVALID_USERNAME','INVALID_REQUEST','LAST_ADMIN','PRIVATE_INITIALIZATION_REQUIRED',...diagnostic,...gateway];
+   const allowed=['FORBIDDEN','SESSION_REQUIRED','AUTH_FAILED','LOGIN_RATE_LIMIT','INVALID_PASSWORD','INVALID_USERNAME','INVALID_REQUEST','LAST_ADMIN','STALE_USER','DUPLICATE_USERNAME','PRIVATE_INITIALIZATION_REQUIRED',...diagnostic,...gateway];
    return reply([...diagnostic,...gateway].includes(e.message)?503:e.message==='LOGIN_RATE_LIMIT'?429:e.message==='AUTH_FAILED'?401:403,{ok:false,error:allowed.includes(e.message)?e.message:'REC_REQUEST_FAILED'});
   }
  };
 }
-export async function cleanupLocal(storage,now=Date.now){let pending=false;for(const prefix of ['local:session:','local:rate:'])for(const[k,v]of await storage.list({prefix})){if(v.exp<=now())await storage.delete(k);else pending=true;}if(pending && storage.setAlarm)await storage.setAlarm(now()+60000);}
+async function pruneLocal(storage,now){
+ return storage.transaction(async tx=>{
+  const time=now();
+  let next=Infinity;
+  for(const prefix of ['local:session:','local:rate:']){
+   for(const [key,value] of await tx.list({prefix})){
+    if(value.exp<=time)await tx.delete(key);
+    else next=Math.min(next,value.exp);
+   }
+  }
+  return next;
+ });
+}
+export async function cleanupLocal(storage,now=Date.now){
+ const next=await pruneLocal(storage,now);
+ if(Number.isFinite(next) && storage.setAlarm)await storage.setAlarm(Math.max(now()+1000,next));
+}
