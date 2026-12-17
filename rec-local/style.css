@@ -53,3 +53,33 @@ dialog input[type="date"]::-webkit-date-and-time-value{min-inline-size:0;text-al
 #view details{margin:.65rem 0;padding:.6rem;border:1px solid #e0e8ef;border-radius:.6rem}
 #view summary{cursor:pointer;font-weight:650}
 .scroll td,.scroll th{white-space:nowrap}
+
+#notice:not(:empty),[role="alert"][data-tone]:not(:empty){border-radius:.5rem;padding:.6rem .8rem;background:#e8f1fa;color:#174e6d}
+#notice[data-tone="success"],[data-tone="success"]{background:#e5f4e9;color:#165d34}
+#notice[data-tone="error"],[data-tone="error"]{background:#fcece9;color:#952c20}
+#notice[data-tone="warning"],[data-tone="warning"]{background:#fff1dc;color:#804301}
+input[type="date"],input[type="month"]{display:block;width:100%;min-width:0;max-width:100%;inline-size:100%;box-sizing:border-box}
+input[type="date"]::-webkit-date-and-time-value,input[type="month"]::-webkit-date-and-time-value{text-align:left;min-width:0}
+form label,fieldset{min-width:0}
+.field-error{display:block;color:#952c20;font-size:.88rem}
+.required-mark{color:#952c20;margin-inline-start:.25rem}
+.choice-buttons{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center}
+.choice-buttons button{background:#edf3f7;color:#173b52;border-color:#b8cbd8}
+.choice-buttons button[aria-pressed=true]{background:#174e6d;color:white}
+.choice-buttons button[data-choice="in"][aria-pressed=true]{background:#18663d}
+.choice-buttons button[data-choice="out"][aria-pressed=true]{background:#a1352b}
+.entry-options{min-width:0}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr));gap:.5rem}
+.metric{border:1px solid #dfe8ef;border-radius:.65rem;padding:.65rem;overflow-wrap:anywhere}
+.metric span,.metric strong{display:block}
+.metric span{font-size:.875rem}
+.metric.medium strong{font-size:1.15rem}
+.metric.large strong{font-size:1.35rem}
+.metric.xl strong{font-size:1.75rem}
+.metric[data-value-tone="success"] strong{color:#165d34}
+.metric[data-value-tone="error"] strong{color:#952c20}
+.metric[data-value-tone="warning"] strong{color:#804301}
+.cash-cycle{padding:.75rem 0;border-top:1px solid #dfe8ef}
+.owner-group li{margin:.4rem 0;overflow-wrap:anywhere}
+.operation-row p{margin:.2rem 0}
+progress{display:block;width:min(100%,20rem);margin:.5rem 0}

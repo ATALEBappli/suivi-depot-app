@@ -3,8 +3,9 @@
 import {createHmac} from 'node:crypto';
 import {requireThat} from '../rec-server/security.mjs';
 export const passwordPolicy=Object.freeze({algorithm:'PBKDF2-SHA256',iterations:600000,saltBytes:32,keyBytes:32});
-export function passwordInput(value){requireThat(typeof value==='string' && [...value].length>=15 && [...value].length<=128 && Buffer.byteLength(value)<=512 && !/[\u0000-\u001f\u007f]/.test(value),'INVALID_PASSWORD');return value;}
-export function usernameInput(value){requireThat(typeof value==='string' && /^[a-z0-9][a-z0-9._-]{2,63}$/.test(value),'INVALID_USERNAME');return value;}
+export const passwordMinimum=role=>role==='admin'?15:8;
+export function passwordInput(value,role='admin'){requireThat(typeof value==='string' && [...value].length>=passwordMinimum(role) && [...value].length<=128 && Buffer.byteLength(value)<=512 && !/[\u0000-\u001f\u007f]/.test(value),'INVALID_PASSWORD');return value;}
+export function usernameInput(value){value=typeof value==='string'?value.trim().toLowerCase():'';requireThat(/^[a-z0-9][a-z0-9._-]{2,63}$/.test(value),'INVALID_USERNAME');return value;}
 export function derivePasswordHmac(password,salt){
  const key=new TextEncoder().encode(password),block=Buffer.alloc(salt.length+4);
  block.set(salt);block.writeUInt32BE(1,salt.length);
@@ -26,8 +27,8 @@ async function derive(password,salt){
   return derivePasswordHmac(password,salt);
  }
 }
-export async function passwordRecord(password){
- passwordInput(password);
+export async function passwordRecord(password,role='admin'){
+ passwordInput(password,role);
  const salt=crypto.getRandomValues(new Uint8Array(passwordPolicy.saltBytes));
  return {...passwordPolicy,salt:Buffer.from(salt).toString('hex'),hash:Buffer.from(await derive(password,salt)).toString('hex')};
 }

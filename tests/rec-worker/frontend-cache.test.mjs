@@ -10,7 +10,7 @@ const v2={action:'finance.read',multisite:true},v1={...v2,source:'v1'};
 function fixture({restored=false}={}){
  let time=0, timer;
  const calls=[];
- const context={location:{origin:'https://rec.invalid'},Date:{now:()=>time},messages:{},render:()=>{},
+ const context={location:{origin:'https://rec.invalid'},Date:{now:()=>time},messages:{},render:()=>{},notice:()=>{},
   setTimeout:fn=>{timer=fn;},clearTimeout:()=>{timer=null;},
   fetch:(path,opts)=>new Promise(resolve=>calls.push({
    path,body:opts.body && JSON.parse(opts.body),
@@ -18,7 +18,7 @@ function fixture({restored=false}={}){
   }))};
  const helpers=runInNewContext('let user=null,csrf=null,enabled=false;'+source+
   ';({read,api,setSession,requireCurrent,reads})',context);
- helpers.setSession(identity,restored?0:900000);
+ helpers.setSession({...identity,expiresAt:restored?0:900000});
  return {...helpers,calls,tick:ms=>{time+=ms;},expire:()=>timer(),reply:(i,data)=>calls[i].reply(data)};
 }
 
@@ -75,7 +75,7 @@ test('écritures et prévisualisations distinctes, ancien état inutilisable apr
 test('fin de session et changement de compte empêchent le retour de données privées',async()=>{
  const f=fixture(), late=f.read(v2);
  const other={...identity,user:{id:'autre',role:'reader'}};
- f.expire();f.setSession(other,900000);
+ f.expire();f.setSession({...other,expiresAt:900000});
  const current=f.read(v2);
  f.reply(1,{ok:true,revision:2});
  await current;
