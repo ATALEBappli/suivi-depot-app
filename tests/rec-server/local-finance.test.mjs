@@ -391,7 +391,7 @@ test('V1 : donation, aide, divers, travaux, références et plusieurs paiements 
  assert.equal(f.configure({category:{...taxes,frequency:'quarterly'}}).ok,true);
  f.save({...bill,category:taxes.id,subcategoryId:'property-taxes-2',meterId:'',meterLabel:'Foncier fictif'});
  assert.equal(f.configure({record:{id:'contractor-1',kind:'contractor',label:'Intervenant fictif',active:true}}).ok,true);
- f.save({...detailed,activity:'headm',siteId:'headm',category:'construction',subcategoryId:'construction-6',contractorId:'contractor-1'});
+ f.save({...detailed,activity:'headm',siteId:'headm',category:'construction',subcategoryId:'construction-6',contractorId:'contractor-1',description:'Maçonnerie fictive'});
  const history=f.read('summary').transactions;
  assert.equal(history.filter(t=>t.category==='sonelgaz' && t.chargePeriod===4).length,2);
  assert.deepEqual(history.filter(t=>t.category===taxes.id).map(t=>t.frequency),['annual','quarterly']);
@@ -402,7 +402,7 @@ test('V1 : donation, aide, divers, travaux, références et plusieurs paiements 
 test('V1 : ouverture datée, retraits, dépôts, virements, change bidirectionnel et frais séparés',()=>{
  const f=functionalV1();f.configure({seed:true});
  let account=f.read('settings').records.find(a=>a.id==='personal-checking');
- assert.equal(f.configure({record:{...account,opening:{amount:1000,date:'2025-01-01'}}}).ok,true);
+ assert.equal(f.configure({record:{...account,opening:{amount:1000,date:'2025-01-01'},confirmOpening:true}}).ok,true);
  assert.equal(f.read('bank').balances.find(b=>b.accountId==='cash-dzd').hasOpening,false);
  f.save(treasury('withdrawal','in',100,'personal-checking',{destinationId:'cash-dzd'}));
  f.save(treasury('deposit','out',20,'cash-dzd',{destinationId:'mother-checking'}));
@@ -419,8 +419,8 @@ test('V1 : ouverture datée, retraits, dépôts, virements, change bidirectionne
  assert.equal(tx.rate,0.04);assert.equal(tx.feeCents,500);assert.equal(tx.movements.length,2);
  assert.equal(f.preview(treasury('transfer','out',12,'cash-eur',{destinationId:'cash-dzd'})).error,'INVALID_FINANCE');
  assert.equal(f.preview(treasury('withdrawal','in',12,'personal-checking',{destinationId:'cash-dzd',operationDate:'2024-01-01'})).error,'INVALID_ACCOUNT');
- assert.equal(f.configure({record:{...account,opening:{amount:1000,date:'2026-01-01'}}}).error,'INVALID_FINANCE');
- assert.equal(f.configure({record:{...account,currency:'EUR'}}).error,'INVALID_FINANCE');
+ assert.equal(f.configure({record:{...account,opening:{amount:1000,date:'2026-01-01'},confirmOpening:true}}).error,'INVALID_ACCOUNT');
+ assert.equal(f.configure({record:{...account,currency:'EUR'}}).error,'ACCOUNT_LOCKED');
  const legacy=f.read(undefined);
  assert.equal(legacy.transactions.length,0);
 });
@@ -493,4 +493,202 @@ test('V1 : le reclassement du catalogue ne change pas la nature historique des c
  assert.equal(f.write({action:'finance.write',transaction:draft,expectedRevision:p.revision,previewHash:p.previewHash,requestId:randomUUID()}).ok,true);
  assert.equal(f.configure({category:{...cat,behavior:''}}).ok,true);
  assert.equal(f.read('summary').transactions[0].financialClass,'deposit');
+});
+
+function financeLot(extra={}){
+ const f=functionalV1(extra);
+ assert.equal(f.configure({seed:true}).ok,true);
+ const settings=f.read('settings');
+ for(const [id,amount] of [['cash-dzd',100000],['cash-eur',500],['personal-checking',100000]]){
+  const account=settings.records.find(row=>row.id===id);
+  assert.equal(f.configure({record:{...account,opening:{amount,date:'2025-01-01'},confirmOpening:true}}).ok,true);
+ }
+ const command=(command,role='admin',revision=f.read('overview').revision,requestId=randomUUID())=>
+  signed(f.r,{action:'finance.write',requestId,expectedRevision:revision,command},role);
+ const cash=(id='cash-dzd')=>f.read('overview').cash.find(c=>c.accountId===id);
+ const count=(amount,decision,comment,accountId='cash-dzd')=>
+  command({action:'validate',accountId,amount,theoretical:cash(accountId).theoretical,decision,comment});
+ const misc=(direction,amount,fields={})=>({...fields,direction,amount,operationDate:fields.operationDate ?? v1Day,
+  category:direction==='in'?'misc-in':'misc-out',activity:'famille',description:'Opération fictive',siteId:'',accountId:'cash-dzd'});
+ const lookup=body=>f.read('summary').transactions.find(t=>t.requestId===body.requestId);
+ return {...f,command,cash,count,misc,lookup};
+}
+
+test('EVO-001/004 : activités historiques, doublons normalisés, droits et changement de titulaire',()=>{
+ const f=financeLot();
+ const base=f.read('settings');
+ const account=base.records.find(a=>a.id==='personal-checking');
+ const action=f.save(f.misc('in',30));
+ assert.equal(f.configure({activity:{id:'famille',label:'Famille fictive',active:false,order:4,sense:'in'}}).ok,true);
+ assert.equal(f.preview(f.misc('in',5)).error,'INVALID_REFERENCE');
+ assert.equal(f.lookup(action).activityLabel,'Famille / Divers');
+ assert.equal(f.configure({activity:{id:'famille',label:'Charges   communes'}}).error,'INVALID_CATALOG');
+ assert.equal(f.configure({activity:{id:'famille',label:'Famille fictive',active:true,order:4,sense:'in'}}).ok,true);
+ assert.equal(f.preview(f.misc('out',5)).error,'INVALID_REFERENCE');
+ assert.equal(f.preview(f.misc('in',5)).ok,true);
+ assert.equal(f.configure({record:{...account,ownerId:'mother',label:'Compte transféré',opening:{amount:100000,date:'2025-01-01'}}}).ok,true);
+ assert.equal(f.read('bank').records.find(a=>a.id===account.id).ownerId,'mother');
+ assert.equal(f.read('bank').balances.find(a=>a.accountId===account.id).cents,10000000);
+ assert.equal(f.configure({record:{...account,opening:{amount:1,date:'2025-01-01'}}}).error,'INVALID_REQUEST');
+ const empty=base.records.find(a=>a.id==='personal-savings');
+ assert.equal(f.configure({record:{...empty,type:'cash',currency:'EUR'}}).ok,true);
+});
+
+test('EVO-008 : périodes inclusives, loyer partiel, caution et loyer du bien indépendants du bail',()=>{
+ const f=financeLot();
+ const ref=(action,data)=>{
+  const prior=signed(f.r,{action:'v2.read'});
+  const result=signed(f.r,{action:'v2.write',expectedRevision:prior.revision,requestId:randomUUID(),command:{action,data}});
+  assert.equal(result.ok,true,JSON.stringify(result));return signed(f.r,{action:'v2.read'}).state;
+ };
+ const unit=ref('logement',{siteId:'depot',numero:'01',type:'F2',actif:true,loyerReference:45000,cautionReference:90000}).logements[0];
+ const tenant=ref('locataire',{nom:'Fictif'}).locataires[0];
+ const bail=ref('bail',{logementId:unit.id,locataireId:tenant.id,statut:'actif',arrivee:'2025-01-01',loyer:42000,cautionPrevue:84000}).baux[0];
+ const changed=ref('logement',{...unit,loyerReference:47000,cautionReference:94000});
+ assert.equal(changed.logements[0].cautionReference,94000);
+ assert.equal(changed.baux[0].cautionPrevue,84000);
+ assert.equal(changed.loyers[0].montant,42000);
+ const draft={direction:'in',activity:'depot',category:'loyer',operationDate:'2025-11-20',
+  periodStart:'2025-11-15',periodEnd:'2025-12-14',amount:25000,bienId:unit.id,accountId:'cash-dzd'};
+ const preview=f.preview(draft);
+ assert.equal(preview.ok,true,JSON.stringify(preview));
+ assert.equal(preview.transaction.bailId,bail.id);
+ assert.equal(preview.transaction.periodEnd,'2025-12-14');
+ assert.equal(f.preview({...draft,periodEnd:'2025-11-14'}).error,'INVALID_FINANCE');
+ assert.equal(f.preview({...draft,amount:0}).error,'INVALID_FINANCE');
+ assert.equal(f.preview({...draft,periodStart:undefined,periodEnd:undefined,period:'2024-02'}).transaction.periodEnd,'2024-02-29');
+ assert.equal(f.preview({...draft,category:'caution'}).error,'INVALID_FINANCE');
+ assert.equal(f.preview({...f.misc('out',100),description:'   '}).error,'INVALID_FINANCE');
+ assert.equal(f.preview({...f.misc('out',100),activity:'headm',category:'construction',subcategoryId:'construction-1',description:''}).error,'INVALID_FINANCE');
+});
+
+test('EVO-010 : rapprochement et clôture immuable, continuité et indépendance des devises',()=>{
+ const f=financeLot();
+ f.save(f.misc('in',88000));
+ f.save(f.misc('out',62000));
+ assert.equal(f.cash().theoretical,12600000);
+ assert.equal(f.count(124500).error,'INVALID_COUNT');
+ assert.equal(f.count(124500,'adjust','').error,'INVALID_COUNT');
+ const reader={action:'validate',accountId:'cash-dzd',theoretical:12600000,amount:124500,decision:'adjust',comment:'Motif fictif'};
+ assert.equal(f.command(reader,'reader').error,'FORBIDDEN');
+ assert.equal(f.command(reader,'manager').error,'FORBIDDEN');
+ assert.equal(f.command({...reader,action:'draft'},'manager').ok,true);
+ assert.equal(f.cash().draft.real,12450000);
+ const requestId=randomUUID(), revision=f.read('overview').revision;
+ assert.equal(f.command(reader,'admin',revision,requestId).ok,true);
+ assert.equal(f.command(reader,'admin',revision,requestId).replayed,true);
+ assert.equal(f.command(reader).error,'COUNT_STALE');
+ const count=f.cash().count;
+ assert.notEqual(count.eventId,count.regulationId);
+ assert.equal(f.read('export',{mode:'history'}).rows.filter(e=>e.kind==='regularization').length,1);
+ assert.equal(count.difference,-150000);
+ assert.equal(f.cash().theoretical,12450000);
+ assert.equal(f.cash().closure,undefined);
+ assert.equal(f.command({action:'close',accountId:'cash-dzd',countId:count.eventId}).ok,true);
+ const closed=f.cash().closure;
+ assert.equal(closed.start,10000000);
+ assert.equal(closed.regularizations,-150000);
+ assert.equal(f.cash().regularizations,0);
+ assert.equal(f.cash().theoretical,12450000);
+ assert.equal(f.command({action:'close',accountId:'cash-dzd',countId:count.eventId}).error,'COUNT_STALE');
+ f.save(f.misc('in',10000,{operationDate:f.r.api._v2Today_()}));
+ assert.equal(f.cash().theoretical,13450000);
+ assert.equal(f.cash().count.real,12450000);
+ assert.equal(f.cash().stale,true);
+ assert.equal(f.read('details',{accountId:'cash-dzd'}).totals.DZD.in,1000000);
+ assert.equal(f.count(135000,'count-only','Écart fictif').ok,true);
+ assert.equal(f.cash().count.difference,50000);
+ assert.equal(f.command({action:'close',accountId:'cash-dzd',countId:f.cash().count.eventId}).ok,true);
+ assert.equal(f.cash().start,13450000);
+ assert.equal(f.cash().closure.previousClosureId,closed.eventId);
+ assert.equal(f.cash('cash-eur').closure,undefined);
+ assert.equal(f.count(500,undefined,undefined,'cash-eur').ok,true);
+ assert.equal(f.command({action:'close',accountId:'cash-eur',countId:f.cash('cash-eur').count.eventId}).ok,true);
+ assert.equal(f.cash('cash-eur').theoretical,50000);
+ const history=f.read('cash-history',{accountId:'cash-dzd'}).events;
+ assert.deepEqual(history.filter(e=>e.action==='close').map(e=>e.eventId),[f.cash().closure.eventId,closed.eventId]);
+ const account=f.read('settings').records.find(a=>a.id==='cash-dzd');
+ assert.equal(f.configure({record:{...account,opening:{amount:2,date:'2025-01-01'},confirmOpening:true}}).error,'ACCOUNT_LOCKED');
+});
+
+test('EVO-011 : ajout, correction ouverte et clôturée, reclassement, annulation et projection',()=>{
+ const f=financeLot();
+ const write=f.save(f.misc('in',45000));
+ const t=f.lookup(write);
+ assert.notEqual(t.operationId,write.requestId);
+ const operationId=t.operationId;
+ const original=f.read('operation',{operationId});
+ assert.notEqual(original.history[0].eventId,operationId);
+ assert.equal(f.command({action:'information',operationId,reason:'Complément fictif'},'manager').ok,true);
+ assert.equal(f.command({action:'correct',operationId,amount:41000,reason:'Non autorisé'},'manager').error,'FORBIDDEN');
+ assert.equal(f.command({action:'correct',operationId,amount:42000,reason:'Correction fictive'}).ok,true);
+ assert.equal(f.count(142000).ok,true);
+ assert.equal(f.command({action:'close',accountId:'cash-dzd',countId:f.cash().count.eventId}).ok,true);
+ const closed=f.cash().closure;
+ assert.equal(f.command({action:'correct',operationId,amount:40000,operationDate:'2025-11-22',reason:'Deuxième correction'}).ok,true);
+ assert.equal(f.cash().theoretical,14000000);
+ assert.equal(f.cash().closure.theoretical,14200000);
+ assert.equal(f.cash().closure.eventId,closed.eventId);
+ assert.equal(f.read('details',{accountId:'cash-dzd'}).totals.DZD.in,-200000);
+ const category={id:'recette-test',activity:'famille',label:'Recette reclassée',sense:'in',subcategories:[]};
+ assert.equal(f.configure({category}).ok,true);
+ assert.equal(f.command({action:'reclassify',operationId,categoryId:category.id,reason:'Motif fictif'}).ok,true);
+ const effective=f.read('export',{mode:'effective'}).rows;
+ assert.equal(effective[0].amount,40000);
+ assert.equal(effective[0].category,category.id);
+ assert.equal(f.command({action:'cancel',operationId,reason:'Annulation fictive'}).ok,true);
+ assert.equal(f.command({action:'cancel',operationId,reason:'Seconde annulation'}).error,'OPERATION_CANCELLED');
+ assert.equal(f.cash().theoretical,10000000);
+ assert.equal(f.read('export',{mode:'effective'}).rows.length,0);
+ const history=f.read('export',{mode:'history'}).rows.filter(row=>row.operationId===operationId);
+ assert.deepEqual(history.map(e=>e.kind),['transaction','information','correct','correct','reclassify','cancel']);
+ assert.equal(history[0].amount,45000);
+ assert.equal(f.read('operation',{operationId}).original.amount,45000);
+ assert.equal(f.write(write).replayed,true);
+});
+
+test('EVO-010/011 : pagination, intérêts, transfert compensé et surremboursement refusé',()=>{
+ const f=financeLot();
+ for(let i=0;i<24;i++)f.save(f.misc('in',i+1));
+ const q={period:'custom',start:'2025-01-01',end:'2025-12-31',direction:'in',currency:'DZD'};
+ const page=f.read('details',q);
+ assert.equal(page.rows.length,20);
+ assert.equal(page.nextOffset,20);
+ assert.deepEqual(page.totals.DZD,{in:30000,out:0,count:24});
+ assert.equal(f.read('details',{...q,offset:20}).rows.length,4);
+ const interest={...f.misc('in',200),category:'bank-interest',activity:'bank-costs',accountId:'personal-checking'};
+ f.save(interest);
+ assert.equal(f.preview({...interest,accountId:'cash-dzd'}).error,'INVALID_ACCOUNT');
+ const move=f.save(treasury('transfer','out',500,'personal-checking',{destinationId:'mother-checking'}));
+ assert.equal(f.command({action:'correct',operationId:f.lookup(move).operationId,amount:300,reason:'Virement fictif corrigé'}).ok,true);
+ const moveId=f.lookup(move).operationId;
+ assert.equal(f.command({action:'correct',operationId:moveId,destinationId:'cash-eur',reason:'Devise incompatible'}).error,'INVALID_ACCOUNT');
+ assert.equal(f.command({action:'correct',operationId:moveId,destinationId:'mother-savings',reason:'Compte destinataire corrigé'}).ok,true);
+ const balances=f.read('bank').balances;
+ assert.equal(balances.find(b=>b.accountId==='personal-checking').cents,9990000);
+ assert.equal(balances.find(b=>b.accountId==='mother-checking').cents,0);
+ assert.equal(balances.find(b=>b.accountId==='mother-savings').cents,30000);
+ const loan=f.save(treasury('loanGranted','out',1000,'cash-eur',{person:'Personne fictive'}));
+ const paid=f.save(treasury('loanRepaid','in',800,'cash-eur',{loanId:loan.requestId}));
+ assert.equal(f.command({action:'correct',operationId:f.lookup(loan).operationId,amount:700,reason:'Capital incohérent'}).error,'INVALID_LOAN');
+ assert.equal(f.command({action:'cancel',operationId:f.lookup(loan).operationId,reason:'Prêt partiellement remboursé'}).error,'INVALID_LOAN');
+ assert.equal(f.command({action:'correct',operationId:f.lookup(paid).operationId,amount:900,reason:'Remboursement corrigé'}).ok,true);
+ assert.equal(f.read('loans').loans[0].remainingCents,10000);
+});
+
+test('EVO-011 : une correction est atomique après interruption et rejouable uniquement par son auteur',()=>{
+ let interrupt=true;
+ const f=financeLot({afterAppend:(name,row)=>{
+  if(interrupt && name==='rec_finance_commits' && row[0]==='correct-fixture'){interrupt=false;throw Error('INTERRUPTED');}
+ }});
+ const move=f.save(treasury('exchange','out',100,'cash-eur',{destinationId:'cash-dzd',destinationAmount:25000}));
+ const command={action:'correct',operationId:f.lookup(move).operationId,amount:90,destinationAmount:20000,reason:'Change fictif corrigé'};
+ const rev=f.read('overview').revision;
+ assert.equal(f.command(command,'admin',rev,'correct-fixture').ok,false);
+ assert.equal(f.command(command,'admin',rev,'correct-fixture').replayed,true);
+ assert.equal(f.command({...command,amount:80},'admin',rev,'correct-fixture').error,'IDEMPOTENCY_CONFLICT');
+ assert.equal(f.command(command,'admin',rev,'other-fixture').error,'STALE_REVISION');
+ assert.equal(f.cash('cash-eur').theoretical,41000);
+ assert.equal(f.cash().theoretical,12000000);
+ assert.equal(f.read('operation',{operationId:command.operationId}).history.length,2);
 });

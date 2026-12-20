@@ -21,12 +21,25 @@ const messages={AUTH_FAILED:'Identifiant ou mot de passe incorrect.',LOGIN_RATE_
 for(const code of ['REC_GATEWAY_REDIRECT_INVALID','REC_GATEWAY_FETCH_FAILED','REC_GATEWAY_SIGNING_FAILED','REC_GATEWAY_INVALID_JSON','REC_GATEWAY_INVALID_ENVELOPE'])messages[code]='Liaison Apps Script non disponible ('+code+'). Aucune écriture présumée.';
 messages.REC_GATEWAY_POST_FAILED='Appel initial à Google Apps Script indisponible (REC_GATEWAY_POST_FAILED). Aucun nouvel essai automatique.';
 messages.REC_GATEWAY_REDIRECT_FETCH_FAILED='Réponse redirigée par Google indisponible (REC_GATEWAY_REDIRECT_FETCH_FAILED). Aucun nouvel essai automatique.';
-function notice(text=''){ $('notice').textContent=text; }
+const noticeIcons={success:'✓ Succès',error:'✕ Erreur',warning:'⚠ Avertissement',info:'ⓘ Information'};
+function notice(text='',tone='info'){
+ const target=$('notice');
+ target.dataset.tone=tone;
+ target.textContent=text?noticeIcons[tone]+' — '+text:'';
+}
+const frenchDate=value=>value?new Intl.DateTimeFormat('fr-FR',{dateStyle:'short',...(value.length>10?{timeStyle:'short'}:{timeZone:'UTC'})}).format(new Date(value)):'—';
+const normalizeUsername=value=>value.trim().toLowerCase();
+const minimumPassword=role=>role==='admin'?15:8;
+function checkPasswordLength(value,role){
+ const minimum=minimumPassword(role);
+ if([...value].length<minimum)throw Error('Le mot de passe doit contenir au moins '+minimum+' caractères.');
+}
 function node(tag,text,parent,attrs={}){const e=document.createElement(tag);if(text!==null)e.textContent=text;for(const[k,v]of Object.entries(attrs))e.setAttribute(k,v);parent?.append(e);return e;}
 function field(form,name,label,type='text',options){const l=node('label',label,form);const e=node(options?'select':'input',null,l,{name});if(options)for(const[value,text]of options)node('option',text,e,{value});else e.type=type;e.required=true;return e;}
 const freshness={'finance.read':15000,'v2.read':60000,'rec.reference':60000};
 const reads=new Map(), readGenerations=new Map(), snapshots=new WeakMap();
-let sessionEpoch=0, sessionDeadline=0, sessionTimer, sessionCheck, loggingOut=false;
+let operationFilters=null;
+let sessionEpoch=0, sessionDeadline=0, sessionTimer, warningTimer, sessionCheck, loggingOut=false, lastActivity=0, activityRequest, savedDraft, entryShortcut;
 const obsolete=()=>Object.assign(Error('La vue a changé. Actualisez les données.'),{code:'OBSOLETE_READ'});
 const financialGroup=body=>body.source==='v1'?'finance.v1':'finance.v2';
 const readGroup=body=>body.action==='finance.read'?financialGroup(body):body.action;
@@ -55,16 +68,34 @@ function invalidateReads(...groups){
  for(const [key,entry] of reads)if(groups.includes(entry.group))reads.delete(key);
 }
 function clearReads(){invalidateReads('finance.v1','finance.v2','v2.read','rec.reference');}
-function setSession(next,deadline=0){
+function setSession(next){
  sessionEpoch++;
- clearReads();sessionCheck=null;clearTimeout(sessionTimer);
+ clearReads();sessionCheck=null;activityRequest=null;lastActivity=Date.now();
+ if(next?.user?.id!==user?.id)operationFilters=null;
  user=next?.user ?? null;csrf=next?.csrf ?? null;enabled=next?.backendEnabled ?? false;
- sessionDeadline=deadline;
- if(user && deadline){
-  const epoch=sessionEpoch;
-  sessionTimer=setTimeout(()=>{if(epoch===sessionEpoch){setSession(null);render();}},Math.max(0,deadline-Date.now()));
- }
+ scheduleDeadline(next?.expiresAt ?? 0);
+ if(user && savedDraft?.userId!==user.id)savedDraft=null;
 }
+function scheduleDeadline(deadline){
+ clearTimeout(sessionTimer);clearTimeout(warningTimer);
+ sessionDeadline=deadline;
+ if(!user || !deadline)return;
+ const epoch=sessionEpoch;
+ warningTimer=setTimeout(()=>{if(epoch===sessionEpoch)notice('Votre session expire dans cinq minutes au plus.','warning');},Math.max(0,deadline-Date.now()-300000));
+ sessionTimer=setTimeout(()=>{
+  if(epoch!==sessionEpoch)return;
+  setSession(null);render();notice(messages.SESSION_REQUIRED,'warning');
+ },Math.max(0,deadline-Date.now()));
+}
+function renewActivity(event){
+ if(!event.isTrusted || !user || loggingOut || document.visibilityState!=='visible' || activityRequest ||
+  Date.now()-lastActivity<300000)return;
+ lastActivity=Date.now();
+ activityRequest=request('session',{activity:true}).then(data=>scheduleDeadline(data.expiresAt)).catch(error=>{
+  if(error.code!=='OBSOLETE_READ')notice(error.message,'warning');
+ }).finally(()=>{activityRequest=null;});
+}
+
 async function request(path,body){
  const epoch=sessionEpoch;
  if(loggingOut && path!=='logout')throw obsolete();
@@ -74,7 +105,7 @@ async function request(path,body){
  const data=await r.json();
  if(epoch!==sessionEpoch)throw obsolete();
  if(!r.ok || !data.ok){
-  if(data.error==='SESSION_REQUIRED'){setSession(null);render();}
+  if(data.error==='SESSION_REQUIRED'){setSession(null);render();notice(messages.SESSION_REQUIRED,'warning');}
   else if(['FORBIDDEN','AUTH_FAILED'].includes(data.error))clearReads();
   throw Object.assign(Error(messages[data.error] || 'Contrôle REC refusé ('+(data.error || 'CONNECTION_FAILED')+').'),{code:data.error});
  }
@@ -108,6 +139,8 @@ async function read(body,{force=false}={}){
  }
  if(entry?.pending)return entry.pending;
  entry={group,generation:readGeneration(group)};
+ for(const [old,cached] of reads)if(cached.value && cached.expires<=Date.now())reads.delete(old);
+ if(reads.size>=80)for(const [old,cached] of reads)if(cached.value){reads.delete(old);break;}
  reads.set(key,entry);
  entry.pending=request('api',body).then(value=>{
   if(epoch!==sessionEpoch || reads.get(key)!==entry)throw obsolete();
@@ -141,7 +174,7 @@ async function api(body){
 }
 async function run(fn,parent){
  notice();
- try{await fn();}catch(e){if(e.code!=='OBSOLETE_READ' && (!parent || parent.isConnected))notice(e.message || 'Connexion indisponible.');}
+ try{await fn();}catch(e){if(e.code!=='OBSOLETE_READ' && (!parent || parent.isConnected))notice(e.message || 'Connexion indisponible.','error');}
 }
 function refreshControl(parent,load){
  const status=node('p','',parent,{role:'status'});
@@ -165,7 +198,7 @@ function refreshControl(parent,load){
  return refresh;
 }
 function formSubmit(form,fn){form.addEventListener('submit',e=>{e.preventDefault();const button=form.querySelector('button[type="submit"]') || form.querySelector('button');if(button?.disabled)return;if(button)button.disabled=true;run(async()=>{try{await fn();}finally{if(button)button.disabled=false;}});});}
-function render(){ $('login').hidden=!!user;$('workspace').hidden=!user;if(!user){disconnectReferenceFrame();view.replaceChildren();csrf=null;$('identity').textContent='';return;} $('bootstrap').hidden=true;$('identity').textContent=user.username+' — '+labels[user.role];for(const b of $('nav').querySelectorAll('[data-view]'))b.hidden=b.dataset.view==='entry'?user.role==='reader':b.dataset.view==='settings'?user.role!=='admin':false;show('summary');}
+function render(){ $('login').hidden=!!user;$('workspace').hidden=!user;if(!user){disconnectReferenceFrame();view.replaceChildren();csrf=null;$('identity').textContent='';return;} $('bootstrap').hidden=true;$('identity').textContent=user.username+' — '+labels[user.role];for(const b of $('nav').querySelectorAll('[data-view]'))b.hidden=b.dataset.view==='entry'?user.role==='reader':b.dataset.view==='settings'?user.role!=='admin':false;show(savedDraft?.userId===user.id && user.role!=='reader'?'entry':'summary');}
 function table(parent,head,rows){const wrap=node('div',null,parent,{class:'scroll'}),t=node('table',null,wrap),h=node('tr',null,node('thead',null,t));head.forEach(x=>node('th',x,h));const b=node('tbody',null,t);rows.forEach(row=>{const tr=node('tr',null,b);row.forEach(x=>{const cell=node('td',x instanceof Node?null:String(x ?? ''),tr);if(x instanceof Node)cell.append(x);});});}
 const payments=[['cash','Espèces'],['bank','Virement'],['card','Carte'],['cheque','Chèque']];
 const directions=[['in','Entrée'],['out','Sortie']];
@@ -195,7 +228,17 @@ Object.assign(messages,financeMessages,{
  INVALID_FINANCIAL_START:'Le début du suivi financier doit se situer dans la période de location.',
  INVALID_RENT_EFFECT:'Choisissez une date d’effet à partir d’aujourd’hui et après la dernière révision.',
  RENT_OUTSIDE_BAIL:'Vérifiez que les dates de loyer restent dans la période du bail.',
- DUPLICATE_TENANT:'Cette personne existe déjà dans le référentiel.'
+ DUPLICATE_TENANT:'Cette personne existe déjà dans le référentiel.',
+ DUPLICATE_USERNAME:'Cet identifiant est déjà utilisé.',
+ INVALID_USERNAME:'L’identifiant doit contenir 3 à 64 caractères autorisés.',
+ INVALID_PASSWORD:'Vérifiez la longueur du mot de passe pour ce rôle.',
+ LAST_ADMIN:'Le dernier administrateur actif doit conserver ses droits.',
+ STALE_USER:'Le compte a changé. Actualisez la liste avant de le modifier.',
+ INVALID_COUNT:'Vérifiez le montant compté, le commentaire et le traitement de l’écart.',
+ COUNT_STALE:'Le comptage ne correspond plus au cycle ouvert. Actualisez la synthèse.',
+ ACCOUNT_LOCKED:'Ce paramètre est protégé par une ouverture, des mouvements, un comptage ou une clôture.',
+ INVALID_CHANGE:'La modification est identique ou incompatible avec les données de l’opération.',
+ OPERATION_CANCELLED:'L’opération est déjà annulée.'
 });
 function setOptions(select,options,{blank}={}){
  const previous=select.value;
@@ -211,53 +254,457 @@ function toggle(control,visible){
 const localDate=()=>new Date().toLocaleDateString('sv-SE');
 function summary(parent){
  node('h2','Synthèse REC',parent);
-
  if(!enabled){node('p',messages.REC_BACKEND_DISABLED,parent);return;}
- run(async()=>{
-  const source=field(parent,'source','Source','text',[['v2','Transactions TEST REC'],['v1','Transactions historiques réelles']]);
-  const content=node('div',null,parent);
-  let generation=0;
-  const reload=refreshControl(parent,load);
-  async function load(force=false){
-  const current=++generation, requested=source.value;
-  const data=await read(requested==='v1'?{...financeV2,source:'v1'}:financeScope('summary'),{force}).catch(error=>{
-   if(current===generation)throw error;
-  });
-  if(current!==generation || !parent.isConnected)return;
-  const previous=content.querySelector('form');
+ tabs(parent,[['Vue d’ensemble',overview],['Détail des opérations',operationList]]);
+}
+function metric(parent,label,text,tone='',size=''){
+ const section=node('div',null,parent,{class:'metric '+size,'data-value-tone':tone});
+ node('span',label,section);node('strong',text,section);
+}
+function accountBalances(parent,data,accounts){
+ const balances=new Map((data.balances ?? []).map(b=>[b.accountId,b]));
+ for(const currency of ['DZD','EUR']){
+  const rows=accounts.filter(a=>a.currency===currency);
+  if(!rows.length)continue;
+  const sum=rows.reduce((total,a)=>total+(balances.get(a.id)?.cents ?? 0),0);
+  const complete=rows.every(a=>balances.get(a.id)?.hasOpening);
+  node('p',currency+' · '+(complete?'Total '+currencyMoney(sum/100,currency):'Solde incomplet · variation et ouvertures connues '+currencyMoney(sum/100,currency)),parent);
+ }
+}
+function bankGroups(parent,data,accounts){
+ const balances=new Map((data.balances ?? []).map(b=>[b.accountId,b]));
+ for(const group of ownerGroups(data.records ?? [],accounts)){
+  const detail=node('details',null,parent,{class:'owner-group','data-owner':group.owner});
+  node('summary',group.label,detail);
+  accountBalances(detail,data,group.list);
+  const list=node('ul',null,detail);
+  for(const a of group.list){
+   const balance=balances.get(a.id);
+   node('li',a.label+' · '+(balance?.hasOpening?currencyMoney(balance.cents/100,a.currency):
+    'Solde incomplet · '+currencyMoney((balance?.cents ?? 0)/100,a.currency)+' enregistré')+(a.active?'':' · Inactif'),list);
+  }
+ }
+}
+function overview(parent){
+ const content=node('div',null,parent);
+ const reload=refreshControl(parent,async force=>{
+  const data=await read(financeScope('overview'),{force});
+  if(!parent.isConnected)return;
+  const open=new Set([...content.querySelectorAll('details[open]')].map(e=>e.dataset.owner).filter(Boolean));
   content.replaceChildren();
-  const filters=node('form',null,content,{class:'finance-filters'});
-  filters.onsubmit=e=>e.preventDefault();
-  const activity=field(filters,'filterActivity','Activité','text',[['','Toutes'],...data.activities.map(a=>[a.id,a.label]),...(data.balances?[['treasury','Banque et prêts']]:[])]);
-  const site=field(filters,'filterSite','Site','text',siteOptions(data.sites,true));
-  const direction=field(filters,'filterDirection','Sens','text',[['','Tous'],...directions]);
-  const period=field(filters,'filterPeriod','Mois de l’opération','month');
-  period.required=false;
-  const results=node('article',null,content);
-  function refresh(){
-   const transactions=data.transactions.filter(t=>(!activity.value || t.activity===activity.value) &&
-    (!site.value || site.value===(t.siteId ?? t.siteStatus ?? 'unknown')) && (!direction.value || t.direction===direction.value) && (!period.value || t.operationDate.startsWith(period.value+'-')));
-   results.replaceChildren();
-   renderFinancialTotals(results,data,transactions);
-   if(!transactions.length){node('p','Aucune opération pour ces filtres.',results);return;}
-   table(results,['Site','Date','Sens','Activité','Catégorie','Description','Montant'],transactions.slice().reverse().map(t=>[
-    t.siteId?siteName(data.sites,t.siteId):t.siteStatus==='none'?'Sans site':'Site non déterminé',t.operationDate,directions.find(([id])=>id===t.direction)?.[1],data.activities.find(a=>a.id===t.activity)?.label,
-    [categoryTitle(data,t),t.subcategory].filter(Boolean).join(' / '),
-    [t.unit,t.tenant,t.period,t.description,t.person,t.beneficiary,t.reason,t.meterLabel,
-     t.chargeYear && [t.chargeYear,periodNames[t.frequency],t.chargePeriod || ''].filter(Boolean).join(' / '),t.contractorLabel].filter(Boolean).join(' · '),
-    Number.isFinite(t.amount)?currencyMoney(t.amount,t.currency):'—'
-   ]));
+  const accounts=(data.records ?? []).filter(a=>a.kind==='account');
+  const accountMap=new Map(accounts.map(a=>[a.id,a]));
+  const balances=new Map((data.balances ?? []).map(b=>[b.accountId,b]));
+  const persist=async (command,requestId)=>{
+   requireCurrent(data);
+   await api({action:'finance.write',requestId,expectedRevision:data.revision,command});
+   return ()=>reload(false,true);
+  };
+  if(!accounts.length)node('p','Aucun compte ni caisse configuré.',content);
+  for(const currency of ['DZD','EUR']){
+   const fm=cents=>currencyMoney(cents/100,currency);
+   const area=node('article',null,content);
+   node('h3',currency,area);
+   const cash=(data.cash ?? []).filter(c=>c.currency===currency);
+   for(const c of cash){
+    const card=node('section',null,area,{class:'cash-cycle'});
+    const account=accountMap.get(c.accountId);
+    node('h4',account.label,card);
+    const values=node('div',null,card,{class:'metrics'});
+    metric(values,'Caisse de départ',c.openingComplete?fm(c.start):'Solde initial à renseigner');
+    metric(values,'Entrées de caisse',fm(c.in),'success','large');
+    metric(values,'Sorties de caisse',fm(c.out),'error','large');
+    if(c.regularizations)metric(values,'Régularisations',fm(c.regularizations));
+    metric(values,'Caisse théorique',c.openingComplete?fm(c.theoretical):'Solde incomplet');
+    metric(values,'Caisse réelle comptée',c.count?fm(c.count.real):'Aucun comptage','','medium');
+    if(c.count){
+     const difference=c.count.difference;
+     metric(values,'Écart au comptage',fm(difference),difference===0?'success':difference<0?'error':'warning','xl');
+     node('p','Dernier comptage · '+frenchDate(c.count.createdAt),card);
+     if(c.stale)node('p','⚠ Des mouvements ont été enregistrés depuis ce comptage.',card,{'data-tone':'warning'});
+    }
+    node('p','Dernière clôture · '+(c.closure?frenchDate(c.closure.createdAt):'Aucune'),card);
+    if(c.draft)node('p','Comptage à valider · '+fm(c.draft.real)+' · '+frenchDate(c.draft.createdAt),card);
+    const countAction=action(card,user.role==='manager'?'Renseigner un comptage':'Compter la caisse',()=>countCash(c,account,persist));
+    const closeAction=action(card,'Clôturer la caisse',()=>editDialog('Clôturer '+account.label,form=>{
+     node('p','La clôture conserve les montants du cycle et le dernier comptage validé. Elle est définitive.',form);
+     return ()=>({action:'close',accountId:c.accountId,countId:c.count.eventId});
+    },persist,'Confirmer la clôture'));
+    countAction.disabled=user.role==='reader' || !account.active || !c.openingComplete;
+    closeAction.disabled=user.role!=='admin' || !account.active || !c.count || c.stale || c.count.revision<=c.frontier;
+    if(countAction.disabled || closeAction.disabled)node('p',
+     user.role==='reader'?'Votre rôle permet la consultation.':
+     user.role==='manager'?'La validation et la clôture sont réservées à un administrateur.':
+     !account.active?'Cette caisse est inactive.':
+     !c.openingComplete?'Renseignez le solde initial pour commencer le rapprochement.':
+     'La clôture nécessite un comptage validé pour le cycle ouvert, sans mouvement ultérieur.',card);
+    action(card,'Historique des comptages et clôtures',()=>cashHistory(c.accountId,account.label));
+   }
+   const banks=accounts.filter(a=>a.currency===currency && a.type==='bank');
+   node('h4','Comptes bancaires',area);
+   if(banks.length)bankGroups(area,data,banks);else node('p','Aucun compte bancaire dans cette devise.',area);
+   const sum=rows=>rows.every(a=>balances.get(a.id)?.hasOpening)?
+    rows.reduce((total,a)=>total+balances.get(a.id).cents,0):null;
+   const bankTotal=sum(banks);
+   const theoretical=sum(accounts.filter(a=>a.currency===currency));
+   const canTotal=bankTotal!==null && cash.length && cash.every(c=>c.count);
+   const capital=type=>data.loanTotals?.[currency]?.[type] ?? 0;
+   const credits=capital('loanGranted'), debts=capital('borrowing');
+   const totals=node('div',null,area,{class:'metrics'});
+   metric(totals,'Total bancaire',bankTotal===null?'Solde incomplet':fm(bankTotal));
+   metric(totals,'Trésorerie totale théorique',theoretical===null?'Solde incomplet':fm(theoretical),'','large');
+   metric(totals,'Trésorerie au dernier comptage réel',canTotal?fm(bankTotal+cash.reduce((total,c)=>total+c.count.real,0)):'Comptage ou solde manquant','',
+    'medium');
+   metric(totals,'On me doit',fm(credits),'success','large');
+   metric(totals,'Je dois',fm(debts),'error','large');
+   metric(totals,'Solde net des prêts et dettes',fm(credits-debts));
   }
-  for(const control of filters.elements){
-   const value=previous?.elements.namedItem(control.name)?.value;
-   if(value && (control.tagName!=='SELECT' || [...control.options].some(o=>o.value===value)))control.value=value;
-  }
-  filters.addEventListener('input',refresh);
-  refresh();
-  }
-  source.onchange=()=>{content.replaceChildren();return reload();};
-  await reload();
+  for(const detail of content.querySelectorAll('details[data-owner]'))detail.open=open.has(detail.dataset.owner);
  });
+ void reload();
+}
+function countCash(c,account,persist){
+ editDialog('Comptage · '+account.label,form=>{
+  const manager=user.role==='manager';
+  const amount=numeric(form,'amount','Montant réellement compté ('+c.currency+')',c.draft?.real!==undefined?c.draft.real/100:null);
+  const extra=node('div',null,form);extra.hidden=true;
+  const explanation=node('p','',extra);
+  const comment=input(extra,'comment','Commentaire','','text',null,true);
+  comment.maxLength=300;
+  const decision=input(extra,'decision','Traitement de l’écart','','text',[
+   ['','Choisir une décision'],['adjust','Prendre en compte l’écart'],['count-only','Conserver uniquement le comptage']
+  ],true);
+  let balanceAccepted=false, differenceAccepted=false;
+  amount.oninput=()=>{
+   extra.hidden=true;comment.required=false;decision.required=false;
+   comment.parentElement.hidden=decision.parentElement.hidden=false;
+   decision.value='';balanceAccepted=false;differenceAccepted=false;
+  };
+  return ()=>{
+   const value=Number(amount.value), difference=Math.round(value*100)-c.theoretical;
+   if(manager)return {action:'draft',accountId:c.accountId,amount:value};
+   if(difference!==0 && !differenceAccepted){
+    extra.hidden=false;comment.required=decision.required=true;
+    explanation.textContent='Écart · '+currencyMoney(difference/100,c.currency);
+    differenceAccepted=true;
+    comment.focus();
+    throw Error('Renseignez le commentaire et choisissez le traitement de l’écart.');
+   }
+   if(difference===0 && !balanceAccepted){
+    balanceAccepted=true;
+    extra.hidden=false;comment.parentElement.hidden=decision.parentElement.hidden=true;
+    explanation.textContent='Le comptage est équilibré. Confirmez avec le bouton Valider.';
+    throw Error('Confirmez le comptage.');
+   }
+   if(difference && (!comment.value.trim() || !decision.value))throw Error('Indiquez le motif et la décision.');
+   return {action:'validate',accountId:c.accountId,amount:value,theoretical:c.theoretical,
+    comment:difference?comment.value.trim():'',decision:difference?decision.value:'balanced'};
+  };
+ },persist,user.role==='manager'?'Enregistrer le comptage':'Valider');
+}
+function cashHistory(accountId,label){
+ editDialog('Historique · '+label,form=>{
+  const list=node('div',null,form);
+  let offset=0, more;
+  async function load(){
+   const data=await read({...financeScope('cash-history'),accountId,offset});
+   if(!form.isConnected)return;
+   if(!offset && !data.events.length)node('p','Aucun comptage.',list);
+   for(const row of data.events){
+    const block=node('details',null,list);
+    node('summary',({close:'Clôture',validate:'Comptage validé',draft:'Comptage à valider'})[row.action]+' · '+frenchDate(row.createdAt),block);
+    for(const [name,value] of [['Caisse de départ',row.start],['Entrées',row.in],['Sorties',row.out],['Régularisations',row.regularizations],
+     ['Théorique',row.theoretical],['Réelle',row.real],['Écart',row.difference]]){
+     if(value!==undefined)node('p',name+' · '+currencyMoney(value/100,row.currency),block);
+    }
+    if(row.comment)node('p',row.comment,block);
+    node('p',({adjust:'Écart régularisé','count-only':'Comptage seul',balanced:'Comptage équilibré'})[row.decision] ?? '',block);
+   }
+   more.hidden=data.nextOffset===null;offset=data.nextOffset;
+  }
+  more=action(form,'Afficher plus',()=>run(load,form));more.hidden=true;
+  void run(load,form);
+ });
+}
+function operationList(parent){
+ const source=field(parent,'source','Source','text',[['v2','Transactions TEST REC'],['v1','Transactions historiques réelles']]);
+ const disclosure=node('details',null,parent);node('summary','Filtres',disclosure);
+ const form=node('form',null,disclosure,{class:'finance-filters'});
+ const period=field(form,'period','Période','text',[['open','Depuis la dernière clôture'],['month','Mois en cours'],
+  ['year','Année en cours'],['custom','Dates personnalisées']]);
+ const from=field(form,'start','Du','date'), to=field(form,'end','Au','date');
+ from.value=localDate().slice(0,7)+'-01';to.value=localDate();
+ const currency=field(form,'currency','Devise','text',[['','Toutes'],['DZD','DZD'],['EUR','EUR']]);
+ const site=field(form,'siteId','Site','text',[['','Tous']]);
+ const activity=field(form,'activity','Activité','text',[['','Toutes']]);
+ const category=field(form,'category','Catégorie','text',[['','Toutes']]);
+ const sub=field(form,'subcategory','Sous-catégorie','text',[['','Toutes']]);
+ field(form,'direction','Sens','text',[['','Tous'],...directions]);
+ const payment=field(form,'payment','Moyen de paiement','text',[['','Tous'],['cash','Caisse'],['bank','Banque'],...payments.slice(2)]);
+ const account=field(form,'accountId','Compte ou caisse','text',[['','Tous']]);
+ for(const select of form.querySelectorAll('select'))select.required=false;
+ node('button','Appliquer',form,{type:'submit'});
+ const active=node('p','',parent,{class:'active-filters'});
+ const totals=node('article',null,parent), rows=node('div',null,parent);
+ let offset=0, visibleRevision=0, generation=0, data;
+ const more=action(parent,'Afficher plus',()=>run(()=>load(false,true),parent));more.hidden=true;
+ const reload=refreshControl(parent,load);
+ action(form,'Réinitialiser',()=>{
+  for(const element of form.querySelectorAll('select'))element.selectedIndex=0;
+  syncFilters();
+  void reload();
+ });
+ action(parent,'Consulter le journal des événements',()=>inspectEventJournal(data));
+ action(parent,'Exporter les opérations effectives',()=>run(()=>exportFinance('effective'),parent));
+ action(parent,'Exporter l’historique des événements',()=>run(()=>exportFinance('history'),parent));
+ function syncFilters(){
+  toggle(from,period.value==='custom');toggle(to,period.value==='custom');to.min=from.value;
+  const records=data?.records ?? [];
+  setAccountOptions(account,data ?? {},records.filter(r=>r.kind==='account' && (!currency.value || r.currency===currency.value)),'Tous');
+  const categories=(data?.categories ?? []).filter(c=>!activity.value || c.activity===activity.value);
+  setOptions(category,categories.map(c=>[c.id,c.label]),{blank:'Toutes'});
+  setOptions(sub,(categories.find(c=>c.id===category.value)?.subcategories ?? []).map(s=>[s.id ?? s,s.label ?? s]),{blank:'Toutes'});
+ }
+ function query(){
+  return {...financeScope('details'),source:source.value,...Object.fromEntries(new FormData(form))};
+ }
+ async function load(force=false,append=false){
+  const current=++generation;
+  more.disabled=true;
+  let result;
+  const filters=append?operationFilters:(operationFilters?.restore?operationFilters:query());
+  const {restore,...selected}=filters;
+  operationFilters=selected;
+  try{result=await read({...selected,offset:append?offset:0},{force});}
+  finally{if(current===generation)more.disabled=false;}
+  if(current!==generation || !parent.isConnected)return;
+  if(append && result.revision!==visibleRevision){await load(true);return;}
+  if(!append){
+   data=result;visibleRevision=result.revision;rows.replaceChildren();totals.replaceChildren();
+   setOptions(site,siteOptions(result.sites));
+   setOptions(activity,result.activities.map(a=>[a.id,a.label]),{blank:'Toutes'});
+   if(operationFilters?.source===source.value){
+    for(const name of ['siteId','activity','currency','direction','payment','category','subcategory','accountId']){
+     syncFilters();
+     const select=form.elements.namedItem(name), value=operationFilters[name];
+     if([...select.options].some(o=>o.value===value))select.value=value;
+    }
+   }
+   syncFilters();
+   active.textContent=[...form.querySelectorAll('select')].filter(e=>e.value).map(e=>e.selectedOptions[0]?.textContent).join(' · ');
+   if(result.start)node('p',frenchDate(result.start)+' au '+frenchDate(result.end),totals);
+   else if(source.value==='v1')node('p','Historique réel · première opération disponible jusqu’au '+frenchDate(result.end),totals);
+   else{
+    node('p','Cycle ouvert de chaque compte · jusqu’au '+frenchDate(result.end),totals);
+    const boundaries=result.boundaries;
+    if(boundaries.length){
+     const detail=node('details',null,totals);node('summary','Dates par compte',detail);
+     for(const b of boundaries)node('p',(result.records.find(a=>a.id===b.accountId)?.label ?? 'Compte')+' · '+(b.date?(b.closed?'Clôture du ':'Ouverture du ')+frenchDate(b.date):'Première opération disponible'),detail);
+    }
+   }
+   for(const [code,t] of Object.entries(result.totals)){
+    if(currency.value && code!==currency.value)continue;
+    const fm=cents=>currencyMoney(cents/100,code);
+    node('p',code+' · Entrées '+fm(t.in)+' · Sorties '+fm(t.out)+' · Différence '+fm(t.in-t.out)+' · '+t.count+' opération(s)',totals);
+   }
+   if(!result.rows.length)node('p','Aucune opération pour ces filtres.',rows);
+  }
+  for(const t of result.rows){
+   const row=node('article',null,rows,{class:'operation-row'});
+   const title=(t.adjustment?'Correction · ':'')+categoryTitle(data,t);
+   node('strong',title,row);
+   node('p',[frenchDate(t.operationDate),t.siteId?siteName(data.sites,t.siteId):'',t.description || t.person || t.tenant,
+    Number.isFinite(t.amount)?currencyMoney(t.amount,t.currency ?? 'DZD'):''].filter(Boolean).join(' · '),row);
+   action(row,'Consulter',()=>t.operationId?run(()=>inspectOperation(t.operationId,data,reload),parent):
+    editDialog('Détail de l’opération historique',f=>operationValues(f,t,data)));
+  }
+  offset=result.nextOffset;more.hidden=offset===null;
+ }
+ source.onchange=()=>{operationFilters=null;for(const element of form.querySelectorAll('select'))element.selectedIndex=0;void reload();};
+ form.onchange=syncFilters;
+ formSubmit(form,reload);
+ if(operationFilters){
+  operationFilters={...operationFilters,restore:true};source.value=operationFilters.source;
+  for(const name of ['period','start','end'])if(operationFilters[name])form.elements.namedItem(name).value=operationFilters[name];
+ }
+ syncFilters();void reload();
+}
+function operationValues(parent,t,data){
+ if(!t){node('p','Opération annulée.',parent);return;}
+ table(parent,['Champ','Valeur'],[
+  ['Date de réalisation',frenchDate(t.operationDate)],['Date d’enregistrement',frenchDate(t.createdAt)],
+  ['Sens',directions.find(([id])=>id===t.direction)?.[1]],['Site',t.siteId && siteName(data.sites,t.siteId)],
+  ['Activité',t.activityLabel ?? data.activities?.find(a=>a.id===t.activity)?.label],['Catégorie',categoryTitle(data,t)],
+  ['Sous-catégorie',t.subcategory],['Bien',t.unit],['Locataire',t.tenant],['Personne',t.person || t.beneficiary],
+  ['Référence',t.meterLabel],['Période',t.periodStart?frenchDate(t.periodStart)+' au '+frenchDate(t.periodEnd):t.period],
+  ['Montant',Number.isFinite(t.amount)?currencyMoney(t.amount,t.currency ?? 'DZD'):''],
+  ['Commentaire',t.description || t.reason],
+  ...(t.movements ?? []).map(m=>['Mouvement',[
+   data.records?.find(r=>r.id===m.accountId)?.label,currencyMoney(m.cents/100,data.records?.find(r=>r.id===m.accountId)?.currency ?? t.currency)
+  ].filter(Boolean).join(' · ')])
+ ].filter(([,v])=>v));
+}
+async function inspectOperation(operationId,data,reload){
+ const result=await read({...financeScope('operation'),operationId});
+ if(!view.isConnected)return;
+ const t=result.effective;
+ editDialog('Détail de l’opération',form=>{
+  operationValues(form,t,data);
+  const history=node('details',null,form);node('summary','Historique',history);
+  const kinds={transaction:'Saisie originale',information:'Information',correct:'Correction',reclassify:'Reclassement',cancel:'Annulation'};
+  for(const event of result.history){
+   const branch=node('details',null,history);
+   node('summary',kinds[event.kind]+' · '+frenchDate(event.createdAt),branch);
+   if(event.actor)node('p','Auteur · '+(event.actor.startsWith('local:')?'Compte REC '+event.actor.slice(6):event.actor),branch);
+   if(event.reason)node('p',event.reason,branch);
+   if(event.closures?.length)node('p','Correction rattachée à une clôture · effet financier dans le cycle ouvert.',branch);
+   if(event.movements?.length)node('p','Effet financier · '+event.movements.map(x=>frenchDate(x.date)).join(' / '),branch);
+   if(event.before){node('h4','Avant',branch);operationValues(branch,event.before,data);}
+   if(event.after){node('h4','Après',branch);operationValues(branch,event.after,data);}
+   if(event.kind==='transaction')operationValues(branch,result.original,data);
+  }
+  const go=(command,title)=>{
+   form.closest('dialog').close();
+   editDialog(title,editor=>{
+    let values=()=>({});
+    if(command==='correct'){
+     const amount=numeric(editor,'amount','Montant',t.amount);
+     amount.min='.01';
+     const date=input(editor,'date','Date de réalisation',t.operationDate,'date');
+     const destination=t.type==='exchange'?numeric(editor,'destination','Montant destination',t.destinationAmount):null;
+     const records=data.records ?? [];
+     const changeAccount=(movement,index)=>{
+      const prior=records.find(r=>r.id===movement.accountId);
+      const account=field(editor,index===0?'accountId':'destinationId',index===0?'Compte ou caisse':'Destination','text',[]);
+      const bank=t.type==='withdrawal' && index===0 || t.type==='deposit' && index===1 || t.activity==='bank-costs';
+      const cash=t.type==='withdrawal' && index===1 || t.type==='deposit' && index===0;
+      const allowed=records.filter(r=>r.id===prior?.id || r.kind==='account' && r.active && r.currency===prior?.currency &&
+       (!bank || r.type==='bank') && (!cash || r.type==='cash'));
+      setAccountOptions(account,data,allowed,null);
+      account.value=movement.accountId;
+      return account;
+     };
+     const accounts=(t.movements ?? []).map(changeAccount);
+     const description=input(editor,'description','Description',t.description,'text',null,true);
+     description.maxLength=300;
+     values=()=>({amount:Number(amount.value),operationDate:date.value,destinationAmount:destination?Number(destination.value):undefined,
+      accountId:accounts[0]?.value,destinationId:accounts[1]?.value,description:description.value.trim()});
+    }
+    if(command==='reclassify'){
+     const categories=data.categories.filter(c=>c.active!==false);
+     const category=input(editor,'category','Catégorie',t.category,'text',categories.map(c=>[c.id,
+      (data.activities.find(a=>a.id===c.activity)?.label ?? '')+' · '+c.label]));
+     const subcategory=field(editor,'subcategory','Sous-catégorie','text',[]);
+     function options(){
+      const subs=categories.find(c=>c.id===category.value)?.subcategories.filter(s=>typeof s==='string' || s.active && [t.direction,'both'].includes(s.sense)) ?? [];
+      setOptions(subcategory,subs.map(s=>[s.id ?? s,s.label ?? s]),{blank:'Choisir'});toggle(subcategory,subs.length>0);
+     }
+     category.onchange=options;options();subcategory.value=t.subcategoryId ?? t.subcategory;
+     values=()=>({categoryId:category.value,subcategoryId:subcategory.disabled?undefined:subcategory.value});
+    }
+    if(command==='cancel')node('p','L’annulation neutralise les effets financiers et conserve la saisie originale.',editor);
+    const reason=field(editor,'reason',command==='information'?'Information à ajouter':'Motif');reason.maxLength=300;
+    return ()=>({action:command,operationId,reason:reason.value.trim(),...values()});
+   },async (change,requestId)=>{
+    await api({action:'finance.write',command:change,requestId,expectedRevision:result.revision});
+    return ()=>reload(false,true);
+   });
+  };
+  if(user.role!=='reader')action(form,'Ajouter une information',()=>go('information','Ajouter une information'));
+  if(user.role==='admin' && t){
+   action(form,'Corriger l’opération',()=>go('correct','Corriger l’opération'));
+   if(!t.type)action(form,'Reclasser l’opération',()=>go('reclassify','Reclasser l’opération'));
+   action(form,'Annuler l’opération',()=>go('cancel','Annuler l’opération'));
+  }
+ });
+}
+function inspectEventJournal(data){
+ editDialog('Journal des événements',form=>{
+  const list=node('div',null,form);
+  let offset=0, revision, more;
+  async function load(){
+   const page=await read({...financeScope('export'),mode:'history',offset});
+   if(!form.isConnected)return;
+   if(revision!==undefined && page.revision!==revision)throw Error('Le journal a changé. Rouvrez la consultation.');
+   revision=page.revision;
+   const labels={transaction:'Saisie',information:'Information',correct:'Correction',reclassify:'Reclassement',
+    cancel:'Annulation',draft:'Comptage à valider',validate:'Comptage validé',regularization:'Régularisation',close:'Clôture'};
+   if(page.rows.length)table(list,['Date','Événement','Catégorie ou caisse','Montant','Motif'],page.rows.map(row=>[
+    frenchDate(row.createdAt),labels[row.kind],row.categoryLabel ?? data?.records?.find(a=>a.id===row.accountId)?.label,
+    Number.isFinite(row.amount)?currencyMoney(row.amount,row.currency ?? 'DZD'):'',row.reason ?? row.comment
+   ]));
+   else node('p','Aucun événement enregistré.',list);
+   offset=page.nextOffset;more.hidden=offset===null;
+  }
+  more=action(form,'Afficher plus',()=>run(load,form));more.hidden=true;
+  void run(load,form);
+ });
+}
+async function exportFinance(mode){
+ const rows=[];
+ let revision,offset=0;
+ do{
+  const result=await request('api',{...financeScope('export'),mode,offset});
+  if(revision!==undefined && revision!==result.revision)throw Error('Le journal a changé. Relancez l’export.');
+  revision=result.revision;rows.push(...result.rows);offset=result.nextOffset;
+ }while(offset!==null);
+ downloadWorkbook(rows,mode);
+ notice('Export Excel préparé.','success');
+}
+function choiceButtons(parent,name,label,choices,initial){
+ const container=node('div',null,parent,{class:'choice-buttons',role:'group','aria-label':label});
+ const control=node('input',null,container,{type:'hidden',name,value:initial});
+ const buttons=choices.map(([value,text])=>action(container,text,()=>{
+  if(control.value===value)return;
+  control.value=value;refresh();control.dispatchEvent(new Event('change',{bubbles:true}));
+ },{'data-choice':value}));
+ function refresh(){buttons.forEach((b,index)=>b.setAttribute('aria-pressed',String(choices[index][0]===control.value)));}
+ refresh();
+ return {container,control,refresh,get value(){return control.value;}};
+}
+function showFieldError(control,text){
+ if(!control || control.disabled)return;
+ const label=control.parentElement;
+ let error=label.querySelector('.field-error');
+ if(!error)error=node('span','',label,{class:'field-error'});
+ error.id='error-'+control.name;error.textContent=text;
+ control.setAttribute('aria-invalid','true');control.setAttribute('aria-describedby',error.id);
+ const options=control.closest('details');if(options)options.open=true;
+}
+function bindFieldErrors(form){
+ form.addEventListener('invalid',e=>showFieldError(e.target,e.target.validationMessage),true);
+ form.addEventListener('input',e=>{
+  e.target.parentElement?.querySelector('.field-error')?.remove();
+  e.target.removeAttribute('aria-invalid');e.target.removeAttribute('aria-describedby');
+ });
+}
+function updateRequiredMarks(form){
+ for(const control of form.elements){
+  if(control.parentElement?.tagName!=='LABEL')continue;
+  const label=control.parentElement;
+  label.querySelector('.required-mark')?.remove();
+  if(!control.disabled && control.required)control.before(node('span','*',null,{class:'required-mark','aria-hidden':'true'}));
+ }
+}
+function ownerGroups(records,accounts){
+ const grouped=new Map();
+ for(const account of accounts){
+  if(!grouped.has(account.ownerId))grouped.set(account.ownerId,[]);
+  grouped.get(account.ownerId).push(account);
+ }
+ return [...grouped].map(([owner,list])=>({
+  owner,label:records.find(o=>o.id===owner)?.label ?? 'Titulaire',list:list.sort((a,b)=>a.currency.localeCompare(b.currency) || a.label.localeCompare(b.label,'fr'))
+ })).sort((a,b)=>a.label.localeCompare(b.label,'fr'));
+}
+function setAccountOptions(select,data,accounts,blank){
+ const previous=select.value;
+ select.replaceChildren();
+ if(blank)node('option',blank,select,{value:''});
+ for(const group of ownerGroups(data.records ?? [],accounts)){
+  const section=node('optgroup',null,select,{label:group.label});
+  for(const a of group.list)node('option',a.label+' · '+group.label+' · '+a.currency,section,{value:a.id});
+ }
+ if([...select.options].some(o=>o.value===previous))select.value=previous;
 }
 function entry(parent){
  node('h2','Saisie — TEST REC',parent);
@@ -268,16 +715,17 @@ function entry(parent){
   let rentals=data.rentals ?? (await read(legacyReference)).units;
   if(!parent.isConnected)return;
   const f=node('form',null,parent),fields=node('fieldset',null,f,{class:'finance-fields'});
-  const direction=field(fields,'direction','Sens de l’opération','text',directions);
+  const direction=choiceButtons(fields,'direction','Sens de l’opération',directions,'in');
   const activity=field(fields,'activity','Activité','text',[...data.activities.map(a=>[a.id,a.label]),...treasuryPools]);
-  const site=field(fields,'siteId','Site','text',[]);
   const category=field(fields,'category','Catégorie','text',[]);
   const sub=field(fields,'subcategory','Sous-catégorie','text',[]);
+  const site=field(fields,'siteId','Site','text',[]);
   const unit=field(fields,data.sites?'bienId':'unit','Bien','text',[]);
   const tenant=field(fields,'bailId','Locataire','text',[]);
-  const period=field(fields,'period','Période du loyer','month');
-  const date=field(fields,'operationDate','Date de l’opération','date');date.value=localDate();
-  const payment=field(fields,'payment','Mode de paiement','text',payments);
+  const periodMode=field(fields,'periodMode','Période du loyer','text',[['month','Mois complet'],['custom','Période personnalisée']]);
+  const period=field(fields,'period','Mois et année','month');period.value=localDate().slice(0,7);
+  const periodStart=field(fields,'periodStart','Du','date');
+  const periodEnd=field(fields,'periodEnd','Au','date');
   const sourceAccount=field(fields,'accountId','Compte ou caisse','text',[]);
   const targetAccount=field(fields,'destinationId','Compte ou caisse de destination','text',[]);
   const targetAmount=numeric(fields,'destinationAmount','Montant destination');
@@ -285,16 +733,20 @@ function entry(parent){
   const person=field(fields,'person','Personne concernée');
   const loan=field(fields,'loanId','Prêt ou emprunt à rembourser','text',[]);
   const beneficiary=field(fields,'beneficiary','Bénéficiaire');
-  const reason=field(fields,'reason','Raison');
   const chargeYear=field(fields,'chargeYear','Année','number');chargeYear.min='1900';chargeYear.max='9999';
-  chargeYear.value=date.value.slice(0,4);
+  chargeYear.value=localDate().slice(0,4);
   const chargePeriod=field(fields,'chargePeriod','Période concernée','text',[]);
   const meter=field(fields,'meterId','Référence ou compteur','text',[]);meter.required=false;
   const meterLabel=field(fields,'meterLabel','Référence ponctuelle');
   const property=field(fields,'propertyId','Appartement ou local','text',[]);property.required=false;
   const contractor=field(fields,'contractorId','Intervenant','text',[]);contractor.required=false;
-  const description=field(fields,'description','Description');description.required=false;description.maxLength=300;
   const amount=field(fields,'amount','Montant (DA)','number');amount.min='.01';amount.max='100000000';amount.step='.01';
+  const description=field(fields,'description','Description');description.required=false;description.maxLength=300;
+  const options=node('details',null,fields,{class:'entry-options'});
+  node('summary','Options complémentaires',options);
+  const date=field(options,'operationDate','Date de paiement','date');date.value=localDate();
+  const currency=choiceButtons(options,'currency','Devise',[['DZD','DZD'],['EUR','EUR']],'DZD');
+  const payment=choiceButtons(options,'payment','Moyen de paiement',[['cash','Caisse'],['bank','Banque']],'cash');
   const submit=node('button','Prévisualiser',fields,{type:'submit'});
   const preview=node('article',null,parent);preview.hidden=true;
   let candidates=[],pending=null,version=0,writing=false;
@@ -302,30 +754,56 @@ function entry(parent){
   const currentType=()=>special()?category.value:'';
   const optionsForType=()=>Object.entries(treasuryTypes).filter(([id,[,sense]])=>sense===direction.value &&
     (activity.value==='loan')===['loanGranted','borrowing','loanRepaid','debtRepaid'].includes(id)).map(([id,[label]])=>[id,label]);
+  const permits=sense=>!sense || sense==='both' || sense===direction.value;
+  function refreshActivities(){
+   setOptions(activity,[...data.activities.filter(a=>a.active!==false && permits(a.sense) &&
+    data.categories.some(c=>c.activity===a.id && c.active!==false && permits(c.sense) &&
+     (c.id!=='loyer' && c.behavior!=='rent' || direction.value==='in')))
+    .sort((a,b)=>(a.order ?? 0)-(b.order ?? 0)).map(a=>[a.id,a.label]),...treasuryPools],{blank:'Choisir une activité'});
+  }
   const currentCategory=()=>data.categories.find(c=>c.id===category.value);
   const behavior=()=>currentCategory()?.behavior || ({loyer:'rent',caution:'deposit'})[category.value];
   const selectionKey=u=>data.sites?u.bienId:u.num;
+  function suggestCycle(){
+   if(periodMode.value!=='custom' || periodStart.value || periodEnd.value)return;
+   const day=data.cycles?.[tenant.value];
+   if(!day)return;
+   const [year,month,current]=date.value.split('-').map(Number);
+   if(!year || !month || !current)return;
+   const start=new Date(Date.UTC(year,month-(current<day?2:1),day));
+   const end=new Date(Date.UTC(start.getUTCFullYear(),start.getUTCMonth()+1,day-1));
+   periodStart.value=start.toISOString().slice(0,10);
+   periodEnd.value=end.toISOString().slice(0,10);
+   periodEnd.min=periodStart.value;
+  }
   function showTenant(){
    const matches=candidates.filter(u=>selectionKey(u)===unit.value);
    setOptions(tenant,matches.map(u=>[u.bailId || 'legacy',u.locataire+(matches.length>1 && u.depart?' — sortie '+u.depart:'')]),
     matches.length===1?{}:{blank:'Choisir un locataire'});
    const u=matches.find(u=>(u.bailId || 'legacy')===tenant.value);
-   const suggested=behavior()==='rent'?(u?.loyers?.find(l=>!l.effet || l.effet<=date.value)?.montant ?? u?.loyer):u?.caution;
+   suggestCycle();
+   const rentalStart=periodMode.value==='custom'?periodStart.value:date.value;
+   const suggested=behavior()==='rent'?(u?.loyers?.find(l=>!l.effet || l.effet<=(rentalStart || date.value))?.montant ?? u?.loyer):u?.caution;
    amount.value=suggested>0?String(suggested):'';
   }
   function showRentals(){
    const rent=behavior()==='rent',caution=behavior()==='deposit',refund=caution && direction.value==='out';
    for(const control of [unit,tenant])toggle(control,rent || caution);
-   toggle(period,rent);
+   toggle(periodMode,rent);
+   toggle(period,rent && periodMode.value==='month');
+   toggle(periodStart,rent && periodMode.value==='custom');
+   toggle(periodEnd,rent && periodMode.value==='custom');
+   periodEnd.min=periodStart.value;
    if(!rent && !caution)return;
    candidates=rentals.filter(u=>u.locataire && (!data.sites || u.siteId===site.value) && (u.actif!==false && !['travaux','construction','indisponible'].includes(u.disponibilite) || refund) &&
-    (!u.arrivee || u.arrivee<=date.value) && (!u.depart || date.value<u.depart || refund));
+    (!u.arrivee || u.arrivee<=date.value) && (rent && periodMode.value==='custom'?
+     (!u.depart || !periodStart.value || periodStart.value<u.depart) && (!u.arrivee || !periodEnd.value || u.arrivee<=periodEnd.value):
+     !u.depart || date.value<u.depart || refund));
    setOptions(unit,[...new Map(candidates.map(u=>[selectionKey(u),u.num+' — '+u.type]))].sort(([a],[b])=>a.localeCompare(b)),
-    {blank:'Choisir un bien'});
+    new Set(candidates.map(selectionKey)).size===1?{}:{blank:'Choisir un bien'});
    showTenant();
   }
   let eligibleSubs=[];
-  const permits=(sense)=>!sense || sense==='both' || sense===direction.value;
   function showCategory(){
    const c=currentCategory();
    eligibleSubs=(c?.subcategories ?? []).filter(s=>typeof s==='string' || s.active && permits(s.sense)).sort((a,b)=>(a.order ?? 0)-(b.order ?? 0));
@@ -354,14 +832,26 @@ function entry(parent){
    const type=currentType(),rule=currentCategory()?.rule;
    const linked=['withdrawal','deposit','transfer','exchange'].includes(type);
    const refund=['loanRepaid','debtRepaid'].includes(type);
-   const accounts=accountOptions(data,a=>(!behavior() || a.currency==='DZD') &&
-    (type!=='withdrawal' || a.type==='bank') && (type!=='deposit' || a.type==='cash'));
-   toggle(sourceAccount,Boolean(data.records?.some(r=>r.kind==='account') || type || ['gift','periodic','misc','work'].includes(rule)));
-   setOptions(sourceAccount,accounts,{blank:'Choisir un compte ou une caisse'});
+   const kind=currentCategory()?.activity==='bank-costs'?'bank':payment.value;
+   const sourceFilter=a=>(special() || a.currency===(behavior()?'DZD':currency.value) && a.type===kind) &&
+    (type!=='withdrawal' || a.type==='bank') && (type!=='deposit' || a.type==='cash');
+   const accounts=(data.records ?? []).filter(a=>a.kind==='account' && a.active && sourceFilter(a));
+   const needsAccount=Boolean(data.records?.some(r=>r.kind==='account') || type || ['gift','periodic','misc','work'].includes(rule));
+   const noChoice=!special() && kind==='cash' && accounts.length===1;
+   setAccountOptions(sourceAccount,data,accounts,noChoice?null:'Choisir un compte ou une caisse');
+   if(noChoice)sourceAccount.value=accounts[0].id;
+   else if(!special() && kind==='cash' && !sourceAccount.value){
+    const shared=accounts.filter(a=>a.ownerId==='shared');
+    if(shared.length===1)sourceAccount.value=shared[0].id;
+   }
+   toggle(sourceAccount,needsAccount);
+   sourceAccount.parentElement.hidden=!needsAccount || noChoice;
    const selected=data.records?.find(r=>r.id===sourceAccount.value);
-   toggle(payment,!special() && (sourceAccount.disabled || selected?.type==='bank'));
-   setOptions(payment,selected?.type==='bank'?payments.filter(([id])=>id!=='cash'):payments);
-   amount.parentElement.firstChild.textContent='Montant ('+(selected?.currency || 'DA')+')';
+   currency.container.hidden=special() || Boolean(behavior());
+   payment.container.hidden=special() || currentCategory()?.activity==='bank-costs';
+   amount.parentElement.firstChild.textContent='Montant ('+(selected?.currency || (behavior()?'DZD':currency.value))+')';
+   sourceAccount.parentElement.firstChild.textContent=type==='withdrawal'?'Compte bancaire source':type==='deposit'?'Caisse source':'Compte ou caisse';
+   targetAccount.parentElement.firstChild.textContent=type==='withdrawal'?'Caisse de destination':type==='deposit'?'Compte bancaire de destination':'Compte ou caisse de destination';
    toggle(targetAccount,linked);
    setOptions(targetAccount,accountOptions(data,a=>a.id!==selected?.id &&
     (!selected || (type==='exchange'?a.currency!==selected.currency:a.currency===selected.currency)) &&
@@ -369,29 +859,62 @@ function entry(parent){
    toggle(targetAmount,type==='exchange');toggle(fee,type==='exchange');
    toggle(person,['loanGranted','borrowing'].includes(type));toggle(loan,refund);
    setOptions(loan,(data.loans ?? []).filter(l=>l.type===(type==='loanRepaid'?'loanGranted':'borrowing') &&
-    (!selected || l.currency===selected.currency)).map(l=>[l.id,l.person+' · '+l.date+' · '+currencyMoney(l.remainingCents/100,l.currency)+' restant']),{blank:'Choisir une référence'});
-   for(const c of [beneficiary,reason])toggle(c,rule==='gift');
+    (!selected || l.currency===selected.currency)).map(l=>[l.id,l.person+' · '+frenchDate(l.date)+' · '+currencyMoney(l.remainingCents/100,l.currency)+' restant']),{blank:'Choisir une référence'});
+   toggle(beneficiary,rule==='gift');
    const periodic=rule==='periodic',frequency=eligibleSubs.find(s=>s.id===sub.value)?.frequency ?? currentCategory()?.frequency;
-   for(const c of [chargeYear,chargePeriod,meter,property])toggle(c,periodic);
-   site.required=periodic || Boolean(data.activities.find(a=>a.id===activity.value)?.siteRequired);
+   const referenceNeeded=periodic && category.value!=='property-taxes';
+   for(const c of [chargeYear,chargePeriod,property])toggle(c,periodic);
+   toggle(meter,referenceNeeded);
+   const described=['travaux','entretien','maintenance'].includes(category.value) || ['maintenance','work'].includes(rule);
+   site.required=periodic || described || Boolean(data.activities.find(a=>a.id===activity.value)?.siteRequired);
    const count=periodCount[frequency] ?? 0;
    setOptions(chargePeriod,count?Array.from({length:count},(_,i)=>[String(i+1),(periodNames[frequency] || '')+' · '+(i+1)]):[['0','Ponctuelle']]);
    setOptions(meter,(data.records ?? []).filter(r=>r.kind==='meter' && r.active && r.siteId===site.value &&
     r.categoryId===category.value).map(r=>[r.id,r.label]),{blank:'Référence ponctuelle'});
-   toggle(meterLabel,periodic && !meter.value);
+   toggle(meterLabel,referenceNeeded && !meter.value);
    setOptions(property,(data.properties ?? []).filter(u=>u.siteId===site.value).map(u=>[u.id,u.label]),{blank:'Aucun bien'});
    toggle(contractor,rule==='work');
    setOptions(contractor,(data.records ?? []).filter(r=>r.kind==='contractor' && r.active).map(r=>[r.id,r.label]),{blank:'Non renseigné'});
-   description.required=rule==='misc';
+   description.required=['misc','gift'].includes(rule) || described || category.value==='divers';
+   description.setCustomValidity(description.required && description.value && !description.value.trim()?'Saisissez une description.':'');
+   person.parentElement.firstChild.textContent=type==='borrowing'?'Prêteur':'Bénéficiaire';
+   updateRequiredMarks(f);
   }
-  direction.onchange=activity.onchange=showActivity;
+  direction.control.onchange=()=>{refreshActivities();showActivity();};
+  activity.onchange=showActivity;
   category.onchange=showCategory;
   site.onchange=()=>{showRentals();showSpecific();};
-  sourceAccount.onchange=meter.onchange=sub.onchange=showSpecific;
-  unit.onchange=tenant.onchange=showTenant;
-  date.onchange=showRentals;
-  showActivity();
-  function invalidate(){version++;pending=null;preview.replaceChildren();preview.hidden=true;}
+  sourceAccount.onchange=meter.onchange=sub.onchange=currency.control.onchange=payment.control.onchange=showSpecific;
+  unit.onchange=()=>{showTenant();updateRequiredMarks(f);};
+  tenant.onchange=showTenant;
+  date.onchange=periodMode.onchange=periodStart.onchange=periodEnd.onchange=()=>{showRentals();updateRequiredMarks(f);};
+  period.onchange=showTenant;
+  description.oninput=()=>description.setCustomValidity(description.required && !description.value.trim()?'Saisissez une description.':'');
+  let restoredRequest=savedDraft?.userId===user?.id?savedDraft.pending:null;
+  const restoration=entryShortcut ?? (savedDraft?.userId===user?.id?savedDraft.values:null);
+  entryShortcut=null;
+  refreshActivities();showActivity();
+  if(restoration){
+   for(const name of ['direction','currency','payment','operationDate','activity','category','siteId','subcategory','periodMode','period',
+    'periodStart','periodEnd','bienId','unit','bailId','accountId','destinationId','loanId']){
+    const control=f.elements.namedItem(name), value=restoration[name];
+    if(control && value!==undefined){
+     control.value=value;
+     control.onchange?.();
+    }
+   }
+   for(const [name,value] of Object.entries(restoration)){
+    const control=f.elements.namedItem(name);if(control && !control.disabled)control.value=value;
+   }
+   for(const item of [direction,currency,payment])item.refresh();
+   if(restoration.operationDate && restoration.operationDate!==localDate())options.open=true;
+  }
+  function remember(){
+   savedDraft={userId:user?.id,values:Object.fromEntries(new FormData(f)),pending};
+  }
+  if(restoration)remember();
+  bindFieldErrors(f);
+  function invalidate(){version++;pending=null;restoredRequest=null;preview.replaceChildren();preview.hidden=true;}
   refreshControl(parent,async force=>{
    if(writing)return;
    invalidate();
@@ -399,39 +922,52 @@ function entry(parent){
    const nextRentals=next.rentals ?? (await read(legacyReference,{force})).units;
    if(!parent.isConnected)return;
    data=next;rentals=nextRentals;
-   setOptions(activity,[...data.activities.map(a=>[a.id,a.label]),...treasuryPools]);
+   refreshActivities();
    showActivity();
   });
-  f.addEventListener('input',invalidate);
-  f.addEventListener('change',invalidate);
+  f.addEventListener('input',()=>{invalidate();remember();});
+  f.addEventListener('change',()=>{invalidate();remember();});
   formSubmit(f,async()=>{
    if(writing || pending || !category.value)return;
    requireCurrent(data);
    const current=version,transaction=Object.fromEntries(new FormData(f));
+   delete transaction.currency;delete transaction.periodMode;
    transaction.amount=Number(transaction.amount);
+   if(transaction.description!==undefined)transaction.description=transaction.description.trim();
    for(const name of ['chargeYear','chargePeriod','destinationAmount','fee']){
     if(transaction[name]==='')delete transaction[name];
     else if(Object.hasOwn(transaction,name))transaction[name]=Number(transaction[name]);
    }
-   if(special()){transaction.type=transaction.category;delete transaction.activity;delete transaction.category;}
+   if(special()){transaction.type=transaction.category;delete transaction.activity;delete transaction.category;delete transaction.payment;}
    else if(data.sites)transaction.siteId=site.value;
    if(eligibleSubs.some(s=>typeof s!=='string' && s.id===transaction.subcategory)){
     transaction.subcategoryId=transaction.subcategory;delete transaction.subcategory;
    }
+   if(!special())transaction.payment=sourceAccount.disabled?payment.value:
+    data.records?.find(a=>a.id===transaction.accountId)?.type ?? payment.value;
    if(transaction.bailId==='legacy')delete transaction.bailId;
-   const result=await api({action:'finance.preview',multisite:true,scope:'entry',transaction});
+   const retry=restoredRequest && JSON.stringify(restoredRequest.transaction)===JSON.stringify(transaction)?restoredRequest:null;
+   let result;
+   try{result=retry?{transaction:retry.preview,revision:retry.expectedRevision,previewHash:retry.previewHash}:await api({action:'finance.preview',multisite:true,scope:'entry',transaction});}
+   catch(error){
+    const target={INVALID_ACCOUNT:'accountId',INVALID_LOAN:'loanId',DUPLICATE_RENT:'amount',
+     INVALID_REFERENCE:behavior()?tenant.name:'siteId',INVALID_FINANCE:'amount'}[error.code];
+    if(target)showFieldError(f.elements.namedItem(target),error.message);
+    throw error;
+   }
    if(current!==version || !parent.isConnected)return;
    requireCurrent(data);
-   pending={action:'finance.write',multisite:true,scope:'entry',transaction,expectedRevision:result.revision,previewHash:result.previewHash,requestId:crypto.randomUUID()};
+   pending={action:'finance.write',multisite:true,scope:'entry',transaction,expectedRevision:result.revision,previewHash:result.previewHash,requestId:retry?.requestId ?? crypto.randomUUID()};
+   const submitBody=pending;
    preview.replaceChildren();preview.hidden=false;
    node('h3','Prévisualisation — TEST REC',preview);
    const t=result.transaction;
    table(preview,['Champ','Valeur'],[
     ['Sens',directions.find(([id])=>id===t.direction)?.[1]],['Activité',data.activities.find(a=>a.id===t.activity)?.label],
     ['Site',t.siteId && siteName(data.sites,t.siteId)],['Catégorie',category.selectedOptions[0].textContent],['Sous-catégorie',t.subcategory],['Bien',t.unit],['Locataire',t.tenant],
-    ['Période',t.period],['Date',t.operationDate],['Mode de paiement',payments.find(([id])=>id===t.payment)?.[1]],
+    ['Période',t.periodStart?frenchDate(t.periodStart)+' au '+frenchDate(t.periodEnd):t.period],['Date',frenchDate(t.operationDate)],['Mode de paiement',payments.find(([id])=>id===t.payment)?.[1]],
     ['Description',t.description],['Opération',treasuryTypes[t.type]?.[0]],
-    ['Bénéficiaire',t.beneficiary],['Raison',t.reason],['Référence',t.meterLabel || t.loanId],
+    ['Bénéficiaire',t.beneficiary],['Raison',t.reason],['Référence',t.meterLabel],
     ['Période de charge',t.chargeYear && [t.chargeYear,periodNames[t.frequency],t.chargePeriod || ''].filter(Boolean).join(' / ')],
     ['Personne',t.person],['Intervenant',t.contractorLabel],
     ['Montant',currencyMoney(t.amount,t.currency)],
@@ -445,9 +981,12 @@ function entry(parent){
     run(async()=>{
      try{
       requireCurrent(data);
-      await api(pending);
+      remember();
+      savedDraft.pending={...submitBody,preview:result.transaction};
+      await api(submitBody);
       pending=null;
-      if(parent.isConnected){show('summary');notice('Opération de test enregistrée.');}
+      savedDraft=null;
+      if(parent.isConnected){show('entry');notice('Opération de test enregistrée.','success');}
      }catch(e){
       if(['STALE_REVISION','PREVIEW_CHANGED','DUPLICATE_RENT','OBSOLETE_READ','STALE_VIEW'].includes(e.code))invalidate();
       else confirm.disabled=false;
@@ -488,10 +1027,10 @@ function editDialog(title,build,save,confirmLabel='Enregistrer'){
    if(!dialog.isConnected)return;
    dialog.close();
    if(afterSave){
-    notice('Modification enregistrée.');
+    notice('Modification enregistrée.','success');
     void afterSave();
    }
-  }catch(e){status.textContent=e.message;}
+  }catch(e){status.dataset.tone='error';status.textContent='✕ Erreur — '+e.message;}
   finally{submit.disabled=cancel.disabled=false;dialog.removeEventListener('cancel',guard);}
  });
  dialog.showModal();
@@ -505,7 +1044,11 @@ function numeric(form,name,label,value,optional=false){
  const control=input(form,name,label,value,'number',null,optional);control.min='0';control.step='.01';return control;
 }
 function configureCategories(parent){
+ const filters=node('form',null,parent,{class:'finance-filters'});
+ filters.onsubmit=e=>e.preventDefault();
+ const status=field(filters,'status','Afficher les éléments','text',[['','Tous'],...yesNo]);
  const content=node('div',null,parent);
+ const matches=item=>!status.value || String(item.active!==false)===status.value;
  const reload=refreshControl(parent,load);
  async function load(force=false){
    const data=await read(financeScope('settings'),{force});
@@ -556,24 +1099,31 @@ function configureCategories(parent){
      const rental=input(form,'rental','Type',String(a?.rental ?? true),'text',[['true','Location'],['false','Autre activité']]);
      const site=input(form,'site','Site fixe',a?.siteId ?? sites[0]?.id,'text',[['','Aucun'],...sites.map(s=>[s.id,s.nom])],true);
      const siteRequired=input(form,'siteRequired','Site à la saisie',String(a?.siteRequired ?? false),'text',[['true','Obligatoire'],['false','Facultatif']]);
-     rental.disabled=site.disabled=Boolean(a);
+     const active=input(form,'active','État',String(a?.active!==false),'text',yesNo);
+    const sense=input(form,'sense','Sens autorisé',a?.sense ?? 'both','text',senses);
+    const order=input(form,'order','Ordre',a?.order ?? 0,'number');
+    rental.disabled=site.disabled=Boolean(a);
+    if(a)rental.value=String(Boolean(a.rental));
      const id=a?.id || 'act-'+crypto.randomUUID();
-     return ()=>({activity:{id,label:label.value,siteId:site.value,rental:rental.value==='true',siteRequired:siteRequired.value==='true'}});
+     return ()=>({activity:{id,label:label.value,siteId:site.value,rental:rental.value==='true',siteRequired:siteRequired.value==='true',active:active.value==='true',sense:sense.value,order:Number(order.value)}});
     },persist);
    }
    action(content,'Ajouter une activité',()=>activityEdit());
-   for(const a of data.activities){
+   for(const a of [...data.activities].sort((a,b)=>(a.order ?? 0)-(b.order ?? 0) || a.label.localeCompare(b.label,'fr'))){
+    const categories=data.categories.filter(c=>c.activity===a.id &&
+     (matches(c) || c.subcategories.some(matches)));
+    if(!matches(a) && !categories.length)continue;
     const branch=node('details',null,content,{'data-branch':a.id});branch.open=previous.includes(a.id);
-    node('summary',a.label,branch);
-    if(!['depot','headm-locatif','headm','charges','famille'].includes(a.id))action(branch,'Modifier l’activité',()=>activityEdit(a));
+    node('summary',a.label+(a.active===false?' · Inactive':''),branch);
+    action(branch,'✎',()=>activityEdit(a),{'aria-label':'Modifier '+a.label});
     action(branch,'Ajouter une catégorie',()=>categoryEdit(a));
-    for(const c of data.categories.filter(c=>c.activity===a.id).sort((a,b)=>(a.order ?? 0)-(b.order ?? 0))){
+    for(const c of categories.sort((a,b)=>(a.order ?? 0)-(b.order ?? 0))){
      const children=node('details',null,branch,{'data-branch':c.id});children.open=previous.includes(c.id);
      node('summary',c.label+(c.active===false?' · Inactive':''),children);
      action(children,'✎',()=>categoryEdit(a,c),{'aria-label':'Modifier '+c.label});
      action(children,c.active===false?'Réactiver':'Désactiver',()=>toggleItem(c));
      action(children,'Ajouter une sous-catégorie',()=>subEdit(c));
-     for(const sub of [...c.subcategories].sort((a,b)=>(a.order ?? 0)-(b.order ?? 0))){
+     for(const sub of c.subcategories.filter(matches).sort((a,b)=>(a.order ?? 0)-(b.order ?? 0))){
       const label=sub.label ?? sub;
       const line=node('p',label+(sub.active===false?' · Inactive':''),children);
       action(line,'✎',()=>subEdit(c,sub),{'aria-label':'Modifier '+label});
@@ -582,6 +1132,7 @@ function configureCategories(parent){
     }
    }
   }
+  status.onchange=()=>void reload();
   void reload();
 }
 function configureSites(parent){
@@ -622,61 +1173,61 @@ function tabs(parent,items){
  }
  open(0);
 }
-function users(parent=view){const panel=node('article',null,parent);node('h3','Utilisateurs',panel);run(async()=>{const result=await request('users',{action:'list'});table(panel,['Identifiant','Rôle','Actif'],result.users.map(u=>[u.username,labels[u.role],u.active?'Oui':'Non']));});const f=node('form',null,panel);node('p','Pour modifier un compte, renseignez son identifiant existant. Toute modification révoque ses sessions.',f);field(f,'username','Identifiant');field(f,'role','Rôle','text',Object.entries(labels));const active=field(f,'active','État','text',[['true','Actif'],['false','Désactivé']]);const password=field(f,'password','Nouveau mot de passe (15 caractères minimum)','password');password.required=false;password.autocomplete='new-password';const current=field(f,'currentPassword','Votre mot de passe administrateur','password');current.autocomplete='current-password';node('button','Enregistrer le compte',f,{type:'submit'});formSubmit(f,async()=>{await request('users',{action:'save',...Object.fromEntries(new FormData(f)),active:active.value==='true'});f.reset();notice('Compte enregistré. Ses anciennes sessions sont révoquées.');});}
-function renderFinancialTotals(parent,data,transactions){
- const totals=new Map(), expenses=new Map(), bySite=new Map();
- function add(currency,direction,cents,group){
-  if(!totals.has(currency))totals.set(currency,{in:0,out:0});
-  totals.get(currency)[direction]+=cents;
-  if(direction==='out'){
-   const key=JSON.stringify([currency,...group]), siteKey=JSON.stringify([currency,group[0]]);
-   expenses.set(key,(expenses.get(key) ?? 0)+cents);
-   bySite.set(siteKey,(bySite.get(siteKey) ?? 0)+cents);
-  }
- }
- for(const t of transactions){
-  const currency=t.currency || 'DZD';
-  if(t.type){
-   if(t.feeCents)add(currency,'out',t.feeCents,['Sans site','Banque','Frais de change']);
-   continue;
-  }
-  if(t.financialClass==='deposit' || !t.financialClass && ['caution','headm-caution'].includes(t.category))continue;
-  if(!Number.isFinite(t.amount) || !['in','out'].includes(t.direction))continue;
-  add(currency,t.direction,Math.round(t.amount*100),[
-   t.siteId?siteName(data.sites,t.siteId):t.siteStatus==='none'?'Sans site':'Site non déterminé',
-   data.activities.find(a=>a.id===t.activity)?.label || t.activity,categoryTitle(data,t)]);
- }
- node('h3','Recettes et dépenses de la sélection',parent);
- for(const currency of totals.size?[...totals.keys()].sort():['DZD']){
-  const sum=totals.get(currency) ?? {in:0,out:0};
-  const fm=cents=>currencyMoney(cents/100,currency);
-  node('p',`Recettes ${fm(sum.in)} · Dépenses ${fm(sum.out)} · Résultat ${fm(sum.in-sum.out)}`,parent);
- }
- const expenseRows=rows=>[...rows].map(([key,cents])=>{
-  const [currency,...group]=JSON.parse(key);
-  return [...group,currencyMoney(cents/100,currency)];
+function users(parent){
+ const filters=node('form',null,parent,{class:'finance-filters'});
+ filters.onsubmit=e=>e.preventDefault();
+ const role=field(filters,'role','Rôle','text',[['','Tous'],...Object.entries(labels)]);
+ const status=field(filters,'status','État','text',[['','Tous'],...yesNo]);
+ const list=node('article',null,parent);
+ let accounts=[];
+ const reload=refreshControl(parent,async()=>{
+  accounts=(await request('users',{action:'list'})).users;
+  if(parent.isConnected)display();
  });
- if(expenses.size){
-  const distribution=node('details',null,parent);
-  node('summary','Répartition des dépenses',distribution);
-  table(distribution,['Site','Dépenses'],expenseRows(bySite));
-  table(distribution,['Site','Activité','Catégorie','Dépenses'],expenseRows(expenses));
+ action(filters,'Ajouter un utilisateur',()=>edit());
+ filters.onchange=display;
+ function display(){
+  list.replaceChildren();
+  table(list,['Identifiant','Nom','Rôle','Statut','Action'],accounts.filter(a=>
+   (!role.value || a.role===role.value) && (!status.value || String(a.active)===status.value)).map(a=>[
+   a.username,a.displayName,labels[a.role],a.active?'Actif':'Inactif',
+   action(null,'✎',()=>edit(a),{'aria-label':'Modifier '+a.username})
+  ]));
  }
- if(!data.balances)return;
- node('h3','Trésorerie et capital restant à ce jour',parent);
- node('p','Les filtres portent sur les opérations. Les soldes REC sont calculés sur les mouvements enregistrés et restent à rapprocher.',parent);
- const accounts=(data.records ?? []).filter(r=>r.kind==='account');
- for(const currency of ['DZD','EUR']){
-  const fm=cents=>currencyMoney(cents/100,currency);
-  function subtotal(type){
-   const selected=accounts.filter(a=>a.currency===currency && (!type || a.type===type));
-   const matches=selected.map(a=>data.balances.find(b=>b.accountId===a.id));
-   return matches.length && matches.every(b=>b?.hasOpening)?fm(matches.reduce((sum,b)=>sum+b.cents,0)):'Solde incomplet';
-  }
-  const capital=type=>(data.loans ?? []).filter(l=>l.type===type && l.currency===currency).reduce((sum,l)=>sum+l.remainingCents,0);
-  node('p',currency+' · Caisses '+subtotal('cash')+' · Banque '+subtotal('bank')+' · Disponible '+subtotal()+
-   ' · À récupérer '+fm(capital('loanGranted'))+' · À rembourser '+fm(capital('borrowing')),parent);
+ function edit(account){
+  editDialog(account?'Modifier '+account.username:'Ajouter un utilisateur',form=>{
+   const name=input(form,'username','Identifiant',account?.username);name.minLength=3;name.maxLength=64;
+   name.autocomplete='off';name.autocapitalize='none';
+   name.onchange=()=>{name.value=normalizeUsername(name.value);};
+   const displayName=input(form,'displayName','Nom affiché',account?.displayName,'text',null,true);
+   displayName.maxLength=100;
+   const access=input(form,'role','Rôle',account?.role ?? 'reader','text',Object.entries(labels));
+   const active=input(form,'active','État',String(account?.active ?? true),'text',yesNo);
+   const password=input(form,'password',account?'Nouveau mot de passe':'Mot de passe',null,'password',null,!!account);
+   password.autocomplete='new-password';password.maxLength=128;
+   const limit=()=>{
+    password.minLength=minimumPassword(access.value);
+    password.required=!account || access.value==='admin' && account.role!=='admin';
+    password.parentElement.firstChild.textContent=(account?'Nouveau mot de passe':'Mot de passe')+' ('+password.minLength+' caractères minimum)';
+   };
+   access.onchange=limit;limit();
+   const current=field(form,'currentPassword','Votre mot de passe administrateur','password');
+   current.autocomplete='current-password';
+   return ()=>{
+    if(password.value || password.required)checkPasswordLength(password.value,access.value);
+    return {action:account?'update':'create',id:account?.id,version:account?.version,username:normalizeUsername(name.value),
+     role:access.value,active:active.value==='true',displayName:displayName.value,password:password.value,currentPassword:current.value};
+   };
+  },async data=>{
+   await request('users',data);
+   return async()=>{
+    const result=await request('session');
+    if(!result.user){setSession(null);render();notice('Compte modifié. Reconnectez-vous.','success');}
+    else await reload(false,true);
+   };
+  });
  }
+ void reload();
 }
 function bank(parent){
  node('h2','Banque',parent);
@@ -703,22 +1254,18 @@ function bank(parent){
   setOptions(account,[['','Tous'],...accounts().map(a=>[a.id,a.label+' · '+(data.records.find(o=>o.id===a.ownerId)?.label ?? '')])]);
   const selected=accounts().filter(a=>!account.value || a.id===account.value);
   const byId=new Map(records.map(r=>[r.id,r]));
+  const open=new Set([...content.querySelectorAll('details[data-owner][open]')].map(e=>e.dataset.owner));
   content.replaceChildren();
   node('h3','Soldes calculés à ce jour',content);
   if(!selected.length)node('p','Aucun compte pour ces filtres.',content);
-  else table(content,['Titulaire','Compte ou caisse','Devise','Solde initial','Solde calculé','Variation enregistrée'],selected.map(a=>{
-   const balance=data.balances.find(b=>b.accountId===a.id);
-   return [byId.get(a.ownerId)?.label,a.label+(a.active?'':' · Inactif'),a.currency,
-    a.opening?currencyMoney(a.opening.cents/100,a.currency)+' · '+a.opening.date:'À renseigner',
-    balance?.hasOpening?currencyMoney(balance.cents/100,a.currency)+' · À rapprocher':'Solde incomplet',
-    currencyMoney(((balance?.cents ?? 0)-(balance?.hasOpening?a.opening.cents:0))/100,a.currency)];
-  }));
+  else bankGroups(content,data,selected);
+  for(const detail of content.querySelectorAll('details[data-owner]'))detail.open=open.has(detail.dataset.owner);
   node('h3','Historique des mouvements',content);
   if(!data.history?.length)node('p','Aucun mouvement pour ces filtres.',content);
-  else table(content,['Date','Compte','Opération','Description','Variation','Taux destination / source','Frais','Référence'],data.history.map(m=>{
+  else table(content,['Date','Compte','Opération','Description','Variation','Taux destination / source','Frais'],data.history.map(m=>{
    const a=byId.get(m.accountId);
-   return [m.date,a?.label,treasuryTypes[m.type]?.[0] || m.type,m.description,currencyMoney(m.cents/100,a?.currency),
-    rateLabel(m),m.feeCents?currencyMoney(m.feeCents/100,m.currency):'',m.id];
+   return [frenchDate(m.date),a?.label,treasuryTypes[m.type]?.[0] || m.type,m.description,currencyMoney(m.cents/100,a?.currency),
+    rateLabel(m),m.feeCents?currencyMoney(m.feeCents/100,m.currency):''];
   }));
   if(offset)action(content,'Précédent',()=>{offset=Math.max(0,offset-100);void reload();});
   if(data.nextOffset!==null && data.nextOffset!==undefined)action(content,'Suivant',()=>{offset=data.nextOffset;void reload();});
@@ -733,29 +1280,56 @@ function bank(parent){
 function loans(parent){
  node('h2','Prêts et emprunts',parent);
  if(!enabled){node('p',messages.REC_BACKEND_DISABLED,parent);return;}
+ const controls=node('div',null,parent);
+ const query=field(controls,'person','Rechercher une personne','search');
+ const nav=node('nav',null,controls,{class:'settings-tabs','aria-label':'Prêts et emprunts'});
  const content=node('div',null,parent);
+ const buttons=[];
+ let selected='loanGranted',items=[];
+ function go(type,loan){
+  entryShortcut={activity:'loan',category:type,direction:treasuryTypes[type][1],loanId:loan?.id,currency:loan?.currency ?? 'DZD'};
+  show('entry');
+ }
+ for(const [id,title] of [['loanGranted','Mes prêts'],['borrowing','Mes emprunts'],['finished','Terminés']]){
+  buttons.push([id,action(nav,title,()=>{selected=id;renderLoans();})]);
+ }
+ if(user.role!=='reader'){
+  action(controls,'Prêter',()=>go('loanGranted'));
+  action(controls,'Emprunter',()=>go('borrowing'));
+ }
+ query.oninput=renderLoans;
+ function renderLoans(){
+  content.replaceChildren();
+  for(const [id,button] of buttons)button.setAttribute('aria-pressed',String(selected===id));
+  const term=query.value.trim().toLocaleLowerCase('fr');
+  const matches=items.filter(l=>(selected==='finished'?l.remainingCents===0:l.type===selected && l.remainingCents>0) &&
+   l.person.toLocaleLowerCase('fr').includes(term));
+  if(!matches.length){node('p','Aucun résultat.',content);return;}
+  for(const currency of ['DZD','EUR']){
+   const list=matches.filter(l=>l.currency===currency).sort((a,b)=>b.date.localeCompare(a.date));
+   if(!list.length)continue;
+   const fm=cents=>currencyMoney(cents/100,currency);
+   const area=node('article',null,content);
+   node('h3',currency,area);
+   if(selected!=='finished')node('p',(selected==='loanGranted'?'On me doit':'Je dois')+' · '+fm(list.reduce((sum,l)=>sum+l.remainingCents,0)),area);
+   for(const l of list){
+    const detail=node('details',null,area);
+    node('summary',l.person+' · '+(l.type==='loanGranted'?'On me doit':'Je dois')+' · '+fm(l.remainingCents),detail);
+    node('p',frenchDate(l.date)+' · '+(l.remainingCents?'En cours':'Terminé'),detail);
+    node('p','Capital initial '+fm(l.initialCents)+' · Remboursé '+fm(l.initialCents-l.remainingCents)+' · Restant '+fm(l.remainingCents),detail);
+    node('progress',null,detail,{value:l.initialCents-l.remainingCents,max:l.initialCents,'aria-label':'Capital remboursé'});
+    if(user.role!=='reader' && l.remainingCents)action(detail,l.type==='loanGranted'?'Recevoir un remboursement':'Rembourser une dette',()=>go(l.type==='loanGranted'?'loanRepaid':'debtRepaid',l));
+    if(l.repayments.length)table(detail,['Date','Montant','Description'],l.repayments.map(r=>[frenchDate(r.date),fm(r.cents),r.description]));
+   }
+  }
+ }
  const reload=refreshControl(parent,async force=>{
   const data=await read(financeScope('loans'),{force});
   if(!parent.isConnected)return;
-  content.replaceChildren();
-  const loans=data.loans ?? [];
-  for(const currency of ['DZD','EUR']){
-   const total=type=>currencyMoney(loans.filter(l=>l.type===type && l.currency===currency).reduce((sum,l)=>sum+l.remainingCents,0)/100,currency);
-   node('p',currency+' · À récupérer '+total('loanGranted')+' · À rembourser '+total('borrowing'),content);
-  }
-  if(!loans.length)node('p','Aucun prêt ni emprunt enregistré.',content);
-  for(const l of [...loans].reverse()){
-   const detail=node('details',null,content);
-   const fm=cents=>currencyMoney(cents/100,l.currency);
-   node('summary',l.person+' · '+treasuryTypes[l.type][0]+' · '+(l.remainingCents?'En cours':'Soldé'),detail);
-   node('p',l.date+' · Référence '+l.id,detail);
-   node('p','Capital initial '+fm(l.initialCents)+' · Remboursé '+fm(l.initialCents-l.remainingCents)+' · Restant '+fm(l.remainingCents),detail);
-   if(l.repayments.length)table(detail,['Date','Montant','Description','Référence'],l.repayments.map(r=>[r.date,fm(r.cents),r.description,r.id]));
-  }
+  items=data.loans ?? [];renderLoans();
  });
  void reload();
 }
-
 function configureTreasury(parent){
  const content=node('div',null,parent);
  const reload=refreshControl(parent,load);
@@ -763,6 +1337,7 @@ function configureTreasury(parent){
   const data=await read(financeScope('settings'),{force});
   if(!parent.isConnected)return;
   const simulationOpen=content.querySelector('details')?.open ?? false;
+  const openGroups=new Set([...content.querySelectorAll('details[data-owner][open]')].map(e=>e.dataset.owner));
   content.replaceChildren();
   const records=data.records ?? [], labels={owner:'Titulaires',account:'Comptes et caisses',meter:'Compteurs et références',contractor:'Intervenants'};
   const names=new Map(records.map(r=>[r.id,r.label]));
@@ -811,14 +1386,24 @@ function configureTreasury(parent){
      const currency=input(form,'currency','Devise',record?.currency ?? 'DZD','text',[['DZD','DZD'],['EUR','EUR']]);
      const owner=input(form,'ownerId','Titulaire',record?.ownerId ?? '','text',[
       ['','Choisir'],...records.filter(r=>r.kind==='owner' && (r.active || r.id===record?.ownerId)).map(r=>[r.id,r.label])]);
-     for(const c of [type,currency,owner])c.disabled=Boolean(record);
+     const restrictions=data.accountRules?.[record?.id];
+     type.disabled=currency.disabled=Boolean(restrictions?.structureLocked);
+     if(type.disabled)node('p','Le type et la devise sont verrouillés dès qu’un solde initial, un mouvement ou un comptage existe.',form);
      const amount=numeric(form,'openingAmount','Solde initial (facultatif)',record?.opening?.cents/100 || (record?.opening?'0':''),true);
      amount.removeAttribute('min');
      const date=input(form,'openingDate','Date du solde initial',record?.opening?.date,'date',null,true);
+     amount.disabled=date.disabled=Boolean(restrictions?.openingLocked);
+     if(amount.disabled)node('p','Le solde initial est protégé par une clôture validée.',form);
+     const confirmation=node('label','Confirmer la modification du solde initial et son impact financier',form);
+     const confirm=node('input',null,confirmation,{type:'checkbox'});
+     const changesOpening=()=>record && (date.value!==(record.opening?.date ?? '') ||
+      (amount.value===''?null:Number(amount.value))!==(record.opening?record.opening.cents/100:null));
+     function updateConfirmation(){confirmation.hidden=!changesOpening();confirm.required=!confirmation.hidden;}
+     amount.oninput=date.oninput=updateConfirmation;updateConfirmation();
      extra=()=>{
       if(Boolean(amount.value)!==Boolean(date.value))throw Error('Indiquez le solde initial et sa date.');
       return {type:type.value,currency:currency.value,ownerId:owner.value,
-       opening:date.value?{date:date.value,amount:Number(amount.value)}:null};
+       opening:date.value?{date:date.value,amount:Number(amount.value)}:null,confirmOpening:confirm.checked};
      };
     }
     if(kind==='meter'){
@@ -837,11 +1422,20 @@ function configureTreasury(parent){
    node('h3',label,section);
    action(section,'Ajouter',()=>edit(kind),{'aria-label':'Ajouter · '+label});
    const list=records.filter(r=>r.kind===kind);
-   if(list.length)table(section,['Libellé','Détails','État','Action'],list.map(r=>[
-    r.label,kind==='account'?[names.get(r.ownerId),r.currency,r.opening?currencyMoney(r.opening.cents/100,r.currency)+' au '+r.opening.date:'Solde initial à renseigner'].join(' · ')
+   const row=r=>[
+    r.label,kind==='account'?[r.currency,r.opening?currencyMoney(r.opening.cents/100,r.currency)+' au '+frenchDate(r.opening.date):'Solde initial à renseigner'].join(' · ')
      :kind==='meter'?[siteName(data.sites,r.siteId),data.categories.find(c=>c.id===r.categoryId)?.label].join(' · '):'',
-    r.active?'Actif':'Inactif',action(null,'Modifier',()=>edit(kind,r),{'aria-label':'Modifier '+r.label})
-   ]));
+    r.active?'Actif':'Inactif',action(null,'✎',()=>edit(kind,r),{'aria-label':'Modifier '+r.label})
+   ];
+   if(kind==='account'){
+    for(const group of ownerGroups(records,list)){
+     const branch=node('details',null,section,{'data-owner':group.owner});
+     branch.open=openGroups.has(group.owner);
+     node('summary',group.label,branch);
+     accountBalances(branch,data,group.list);
+     table(branch,['Compte ou caisse','Ouverture','État','Action'],group.list.map(row));
+    }
+   }else if(list.length)table(section,['Libellé','Détails','État','Action'],list.map(row));
   }
  }
  void reload();
@@ -878,8 +1472,10 @@ function rentalView(parent,history){
   let legacy=null;
   const site=field(filters,'site','Site','text',siteOptions(state.sites));
   const query=history?field(filters,'query','Nom, prénom ou numéro du bien'):null;
-  const status=history?field(filters,'status','Statut','text',[['','Tous'],['current','En cours'],['ended','Terminée'],['future','À venir']]):null;
-  const type=history?field(filters,'type','Type','text',[['','Tous'],...[...new Set(state.logements.map(b=>b.type))].map(t=>[t,t])]):null;
+  const propertyStatuses=[['occupied','Occupé'],['free','Libre'],['construction','En construction'],['unavailable','Indisponible']];
+  const status=field(filters,'status','Statut','text',[['','Tous'],...(history?[['current','En cours'],['ended','Terminée'],['future','À venir']]:propertyStatuses)]);
+  const occupancy=history?null:field(filters,'occupancy','Occupation','text',[['','Toutes'],['occupied','Occupé'],['free','Sans bail en cours']]);
+  const type=field(filters,'type','Type','text',[['','Tous'],...[...new Set(state.logements.map(b=>b.type))].map(t=>[t,t])]);
   const unitFilter=history?field(filters,'unit','Bien','text',[]):null;
   const start=history?field(filters,'from','Période du','date'):null;
   const end=history?field(filters,'to','Période au','date'):null;
@@ -922,6 +1518,7 @@ function rentalView(parent,history){
     const available=input(form,'disponibilite','Disponibilité',u?.disponibilite ?? 'libre','text',Object.entries(availability));
     const active=input(form,'actif','État de la fiche',String(u?.actif ?? true),'text',yesNo);
     const rent=numeric(form,'loyerReference','Loyer de référence (DA)',u?.loyerReference,true);
+    const deposit=numeric(form,'cautionReference','Caution de référence (DA)',u?.cautionReference,true);
     if(u){
      const lease=state.baux.find(b=>b.logementId===u.id && currentLease(b,todayAtParis()));
      const occupant=lease && state.locataires.find(t=>t.id===lease.locataireId);
@@ -929,7 +1526,7 @@ function rentalView(parent,history){
     }
     if(!canWrite())for(const e of form.elements)e.disabled=true;
     return ()=>({action:'logement',data:{id:u?.id,siteId:s.value || undefined,numero:number.value,type:kind.value,etage:floor.value,
-     actif:active.value==='true',disponibilite:available.value,loyerReference:rent.value || null}});
+     actif:active.value==='true',disponibilite:available.value,loyerReference:rent.value || null,cautionReference:deposit.value || null}});
    },canWrite()?saveFrom(base):null);
   }
   function editLease(b,mode='Informations',base=ref){
@@ -1021,9 +1618,14 @@ function rentalView(parent,history){
     if(!rows.length)node('p','Aucune location pour ces filtres.',results);
     return;
    }
-   const apartments=units.filter(u=>u.actif && u.type!=='Local'), shops=units.filter(u=>u.actif && u.type==='Local');
+   const occupied=new Set(rentals.map(b=>b.logementId));
+   const phase=u=>!u.actif || u.disponibilite==='indisponible'?'unavailable':
+    occupied.has(u.id)?'occupied':['construction','travaux'].includes(u.disponibilite)?'construction':'free';
+   const filtered=units.filter(u=>(!type.value || type.value===u.type) && (!status.value || status.value===phase(u)) &&
+    (!occupancy.value || (occupancy.value==='occupied')===occupied.has(u.id)));
+   const apartments=filtered.filter(u=>u.type!=='Local'), shops=filtered.filter(u=>u.type==='Local');
    const counts=node('p','',results,{class:'tenant-legend'});
-   for(const [label,count] of [['Locataires',new Set(rentals.map(b=>b.locataireId)).size],['Appartements',apartments.length],['Locaux commerciaux',shops.length]])
+   for(const [label,count] of [['Locataires',new Set(rentals.map(b=>b.locataireId)).size],['Appartements',apartments.length],['Locaux commerciaux',shops.length],...propertyStatuses.map(([id,text])=>[text,filtered.filter(u=>phase(u)===id).length])])
     node('span',label+' · '+count,counts,{class:'tenant-count'});
    const tenantsPanel=node('article',null,results);
    node('h3','Locataires',tenantsPanel);
@@ -1038,7 +1640,9 @@ function rentalView(parent,history){
     const panel=node('article',null,results);
     node('h3',title,panel);
     if(canWrite())action(panel,'Ajouter',()=>editUnit(null,commercial,base),{'aria-label':'Ajouter '+(commercial?'un local commercial':'un appartement')});
-    table(panel,['Site','Bien','Type','Action'],list.map(u=>[siteName(state.sites,unitSite(u)),u.numero,u.type,
+    table(panel,['Site','Bien','Type','Loyer de référence','Caution de référence','Statut','Action'],list.map(u=>[
+     siteName(state.sites,unitSite(u)),u.numero,u.type,formatMoney(u.loyerReference),formatMoney(u.cautionReference),
+     propertyStatuses.find(([id])=>id===phase(u))[1],
      action(null,canWrite()?'✎':'Consulter',()=>editUnit(u,false,base),{'aria-label':(canWrite()?'Modifier ':'Consulter ')+unitLabel(u)})]));
    }
   }
@@ -1086,22 +1690,92 @@ function rentalView(parent,history){
   }
  },parent);
 }
-function account(view){node('h2','Changer mon mot de passe',view);const f=node('form',null,view);field(f,'currentPassword','Mot de passe actuel','password');const p=field(f,'password','Nouveau mot de passe (15 caractères minimum)','password');p.minLength=15;p.autocomplete='new-password';node('button','Changer et fermer les sessions',f,{type:'submit'});formSubmit(f,async()=>{await request('password',Object.fromEntries(new FormData(f)));setSession(null);f.reset();render();notice('Mot de passe changé. Reconnectez-vous.');});}
+function account(view){node('h2','Changer mon mot de passe',view);const f=node('form',null,view);field(f,'currentPassword','Mot de passe actuel','password');const minimum=minimumPassword(user.role);const p=field(f,'password','Nouveau mot de passe ('+minimum+' caractères minimum)','password');p.minLength=minimum;p.autocomplete='new-password';node('button','Changer et fermer les sessions',f,{type:'submit'});formSubmit(f,async()=>{checkPasswordLength(p.value,user.role);await request('password',Object.fromEntries(new FormData(f)));setSession(null);f.reset();render();notice('Mot de passe changé. Reconnectez-vous.','success');});}
 function show(name){disconnectReferenceFrame();view.replaceChildren();if(!user || loggingOut)return;if(name==='entry' && user.role==='reader' || name==='settings' && user.role!=='admin')return;for(const b of $('nav').querySelectorAll('[data-view]')){if(b.dataset.view===name)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}({summary,entry,properties,bank,loans,settings,account}[name] || summary)(node('section',null,view));}
+for(const type of ['pointerdown','keydown','input'])document.addEventListener(type,renewActivity,{passive:true});
 $('nav').addEventListener('click',e=>{if(e.target.dataset.view)show(e.target.dataset.view);});
 formSubmit($('login-form'),async()=>{
- const started=Date.now();
- await request('login',Object.fromEntries(new FormData($('login-form'))));
+ const data=Object.fromEntries(new FormData($('login-form')));
+ await request('login',{...data,username:normalizeUsername(data.username)});
  $('login-form').reset();
- setSession(await request('session'),started+900000);render();
+ setSession(await request('session'));render();
 });
-formSubmit($('bootstrap-form'),async()=>{await request('bootstrap',Object.fromEntries(new FormData($('bootstrap-form'))));$('bootstrap-form').reset();$('bootstrap').hidden=true;$('login').hidden=false;notice('Administrateur REC créé. Connectez-vous avec votre identifiant et votre mot de passe.');});
+formSubmit($('bootstrap-form'),async()=>{const data=Object.fromEntries(new FormData($('bootstrap-form')));checkPasswordLength(data.password,'admin');await request('bootstrap',{...data,username:normalizeUsername(data.username)});$('bootstrap-form').reset();$('bootstrap').hidden=true;$('login').hidden=false;notice('Administrateur REC créé. Connectez-vous avec votre identifiant et votre mot de passe.','success');});
 $('account').onclick=()=>show('account');
 $('logout').onclick=()=>run(async()=>{
  if(loggingOut)return;
- loggingOut=true;sessionEpoch++;clearReads();
+ savedDraft=null;loggingOut=true;sessionEpoch++;clearReads();
  try{await request('logout',{});}
  finally{loggingOut=false;setSession(null);render();}
 });
 window.recReferenceRequest=async body=>api(body);
 run(async()=>{const s=await request('session');setSession(s);render();$('bootstrap').hidden=!s.bootstrapOnPhone;if(s.bootstrapOnPhone){$('login').hidden=true;notice('Initialisation REC autorisée avec le jeton privé à usage unique.');}else if(s.bootstrapRequired)notice('L’administrateur doit être initialisé par la procédure privée. Aucune inscription publique.');});
+
+function downloadWorkbook(rows,mode){
+ const columns=[
+  ['operationId','Opération'],['eventId','Événement'],['requestId','Demande'],['kind','Type d’événement'],['revision','Révision'],
+  ['actor','Auteur'],['operationDate','Date de réalisation'],['createdAt','Date d’enregistrement'],
+  ['direction','Sens'],['siteId','Site'],['activityLabel','Activité'],['activity','Identifiant activité'],
+  ['categoryLabel','Catégorie'],['category','Identifiant catégorie'],['subcategory','Sous-catégorie'],
+  ['bienId','Bien'],['unit','Numéro du bien'],['bailId','Bail'],['tenant','Locataire'],['beneficiary','Bénéficiaire'],
+  ['person','Personne'],['period','Mois'],['periodStart','Début'],['periodEnd','Fin'],
+  ['amount','Montant'],['currency','Devise'],['payment','Moyen de paiement'],['accountId','Compte ou caisse'],
+  ['description','Commentaire initial'],['comment','Commentaire de caisse'],['meterLabel','Référence'],
+  ['loanId','Référence du prêt'],['chargeYear','Année de charge'],['chargePeriod','Période de charge'],
+  ['movements','Mouvements'],['reason','Motif ou complément'],['before','Anciennes valeurs'],['after','Nouvelles valeurs'],
+  ['theoretical','Théorique en centimes'],['real','Compté en centimes'],['difference','Écart en centimes'],
+  ['decision','Décision'],['countId','Comptage'],['regulationId','Régularisation'],['frontier','Frontière de clôture'],['closures','Clôtures concernées']
+ ];
+ const cell=value=>typeof value==='number' && Number.isFinite(value)?'<c><v>'+value+'</v></c>':
+  '<c t="inlineStr"><is><t xml:space="preserve">'+xmlText(typeof value==='object' && value!==null?JSON.stringify(value):value ?? '')+'</t></is></c>';
+ const sheetRows=[columns.map(([,label])=>label),...rows.map(row=>columns.map(([key])=>row[key]))];
+ const xml='<?xml version="1.0" encoding="UTF-8"?>';
+ const packageNs='http://schemas.openxmlformats.org/package/2006/relationships';
+ const officeNs='http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+ const sheetNs='http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+ const files={
+  '[Content_Types].xml':xml+'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+  '_rels/.rels':xml+'<Relationships xmlns="'+packageNs+'"><Relationship Id="rId1" Type="'+officeNs+'/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+  'xl/workbook.xml':xml+'<workbook xmlns="'+sheetNs+'" xmlns:r="'+officeNs+'"><sheets><sheet name="'+(mode==='history'?'Événements':'Opérations effectives')+'" sheetId="1" r:id="rId1"/></sheets></workbook>',
+  'xl/_rels/workbook.xml.rels':xml+'<Relationships xmlns="'+packageNs+'"><Relationship Id="rId1" Type="'+officeNs+'/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+  'xl/worksheets/sheet1.xml':xml+'<worksheet xmlns="'+sheetNs+'"><sheetData>'+
+   sheetRows.map(row=>'<row>'+row.map(cell).join('')+'</row>').join('')+'</sheetData></worksheet>'
+ };
+ const blob=zipWorkbook(files);
+ const url=URL.createObjectURL(blob), link=node('a',null,document.body,{href:url,download:'suivi-depot-rec-'+mode+'.xlsx'});
+ link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+function xmlText(value){
+ const escaped={'&':'&amp;','<':'&lt;','>':'&gt;'};
+ return String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'').slice(0,32767).replace(/[&<>]/g,c=>escaped[c]);
+}
+// ZIP sans compression, pour produire un XLSX sans dépendance de navigateur.
+function zipWorkbook(files){
+ const encoder=new TextEncoder(), entries=[], directory=[];
+ const crcTable=Uint32Array.from({length:256},(_,byte)=>{
+  for(let bit=0;bit<8;bit++)byte=byte&1?0xedb88320^(byte>>>1):byte>>>1;
+  return byte>>>0;
+ });
+ let offset=0, size=0;
+ const header=(length,fields)=>{
+  const view=new DataView(new ArrayBuffer(length));
+  for(const [position,width,value] of fields){
+   if(width===2)view.setUint16(position,value,true);
+   else view.setUint32(position,value,true);
+  }
+  return view.buffer;
+ };
+ for(const [name,value] of Object.entries(files)){
+  const path=encoder.encode(name), bytes=encoder.encode(value);
+  let crc=-1;
+  for(const byte of bytes)crc=(crc>>>8)^crcTable[(crc^byte)&255];
+  crc=(crc^-1)>>>0;
+  entries.push(header(30,[[0,4,0x04034b50],[4,2,20],[14,4,crc],[18,4,bytes.length],[22,4,bytes.length],[26,2,path.length]]),path,bytes);
+  directory.push(header(46,[[0,4,0x02014b50],[4,2,20],[6,2,20],[16,4,crc],[20,4,bytes.length],
+   [24,4,bytes.length],[28,2,path.length],[42,4,offset]]),path);
+  offset+=30+path.length+bytes.length;size+=46+path.length;
+ }
+ const count=Object.keys(files).length;
+ const end=header(22,[[0,4,0x06054b50],[8,2,count],[10,2,count],[12,4,size],[16,4,offset]]);
+ return new Blob([...entries,...directory,end],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+}

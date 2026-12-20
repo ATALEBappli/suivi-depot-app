@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHmac} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 import {bridge as legacyBridge} from '../../fixtures/rec/lot3/bridge-v7.mjs';
 import {bridge} from '../../rec-server/bridge.mjs';
 import {mac,pins,random} from '../../rec-server/security.mjs';
@@ -16,10 +17,10 @@ const rent={direction:'in',activity:'depot',category:'loyer',operationDate:'2026
   period:'2026-11',amount:18000,payment:'bank',unit:'01',description:'Lot 3 fictif'};
 const baselineGateway=readFileSync(new URL('../../fixtures/rec/lot3/gateway-v7.gs',import.meta.url),'utf8');
 
-function fake({old=false,properties={},signedTransport=true}={}) {
+function fake({old=false,properties={},signedTransport=true,sources}={}) {
   const r=runtime({signedTransport,properties:{REC_GATEWAY_KEY:key,REC_AUTH_MODE:'local',
     REC_LOCAL_AUTH_ENABLED:'1',REC_FINANCE_ENABLED:'1',REC_TEST_TRANSACTIONS:'1',...properties},
-    readScript:file=>readFileSync('apps-script/src/'+file,'utf8')+
+    readScript:file=>(sources?.[file] ?? readFileSync('apps-script/src/'+file,'utf8'))+
       (old && file==='ReferentielV2Api.gs'?'\n'+baselineGateway:'')});
   r.api.Date=class extends Date {
     constructor(...args){super(...(args.length?args:[now()]));}
@@ -426,4 +427,52 @@ test('V1 : projections ciblées et échange en une exécution par requête',asyn
  assert.equal(summary.result.transactions.find(t=>t.type==='exchange').feeCents,200);
  t.diagnostic(JSON.stringify(Object.fromEntries(Object.entries({previous,entry,settings,exchange,commit,bank,loanPage,summary})
   .map(([k,item])=>[k,item.stats]))));
+});
+
+if(process.env.REC_MEASURE_EVO_ANO==='1')test('Lot global : 1 800 écritures sur trois ans, V1 contre candidat',async t=>{
+ const base='e24b36fccc067f7aee5dcfeceae15a92028334dd';
+ const sources=Object.fromEntries(['Code.gs','ReferentielV2.gs','ReferentielV2Api.gs'].map(file=>
+  [file,execFileSync('git',['show',base+':apps-script/src/'+file],{encoding:'utf8'})]));
+ const before=fake({sources}),after=fake();
+ const original={action:'finance.read',scope:'summary',multisite:true};
+ const operation={direction:'out',activity:'famille',category:'misc-out',siteId:'',operationDate:'2026-11-20',
+  amount:52,accountId:'cash-dzd',description:'Dépense fictive'};
+ for(const r of [before,after]){
+  const {call}=connect(r);
+  const seed=await call({action:'finance.configure',scope:'settings',seed:true,requestId:'measure-seed',
+   expectedRevision:0});
+  assert.equal(seed.ok,true,JSON.stringify(seed));
+  const start=Date.UTC(2023,10,20), end=Date.UTC(2026,10,19);
+  for(let i=0;i<1800;i++){
+   const date=new Date(start+(end-start)*i/1800).toISOString().slice(0,10);
+   const requestId='measure-fixture-'+String(i).padStart(4,'0'), created=date+'T12:00:00.000Z';
+   const amount=100+i%30;
+   const transaction={...operation,operationDate:date,amount,currency:'DZD',payment:'cash',financialClass:'expense',
+    movements:[{accountId:'cash-dzd',cents:-amount*100}]};
+   r.tables.rec_finance_commits.push([requestId,JSON.stringify({kind:'transaction',transaction}),created,'local:'+user.id]);
+  }
+ }
+ async function measure(r,body){
+  const {call}=connect(r);
+  const previous={...r.metrics}, start=performance.now(), result=await call(body);
+  const milliseconds=Math.round((performance.now()-start)*100)/100;
+  assert.equal(result.ok,true,JSON.stringify(result));
+  return {result,stats:{...Object.fromEntries(Object.keys(previous).map(key=>[key,r.metrics[key]-previous[key]])),milliseconds}};
+ }
+ const measures={};
+ for(const [name,r,scope] of [['v1',before,'summary'],['lot',after,'overview']]){
+  const overview=await measure(r,{...original,scope});
+  const warm=await measure(r,{...original,scope});
+  const entry=await measure(r,{...original,scope:'entry'});
+  const preview=await measure(r,{action:'finance.preview',scope:'entry',multisite:true,transaction:operation});
+  const saved=await measure(r,{...write(preview.result,operation,'measure-write'),scope:'entry',multisite:true});
+  const detail=name==='lot'?await measure(r,{...original,scope:'details'}):undefined;
+  if(detail)assert.equal(detail.result.rows.length,20);
+  measures[name]={overview:overview.stats,secondBackendRead:warm.stats,entry:entry.stats,preview:preview.stats,
+   write:saved.stats,detail:detail?.stats};
+ }
+ assert.ok(measures.lot.overview.responseBytes<measures.v1.overview.responseBytes/10);
+ assert.equal(measures.lot.overview.opens,1);
+ assert.equal(measures.lot.overview.executions,1);
+ t.diagnostic(JSON.stringify(measures));
 });
