@@ -11,6 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -25,8 +26,9 @@ jobs:
       - name: Préparer et tester le bundle compilé exact, sans publication
         run: |
           mkdir -p work
-          node rec-worker/release.mjs create /tmp/rec-worker-dry-run rec-server/public work/rec-worker-release "$GITHUB_SHA"
-          node tests/rec-worker/release-smoke.mjs work/rec-worker-release "$GITHUB_SHA"
+          source_sha="$(git rev-parse HEAD)"
+          node rec-worker/release.mjs create /tmp/rec-worker-dry-run rec-server/public work/rec-worker-release "$source_sha"
+          node tests/rec-worker/release-smoke.mjs work/rec-worker-release "$source_sha"
   navigateurs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -36,6 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:

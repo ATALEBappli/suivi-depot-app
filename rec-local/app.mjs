@@ -725,6 +725,8 @@ function entry(parent){
   const rentalStatus=node('span','',tenant.parentElement,{class:'rental-status','aria-live':'polite'});
   const periodMode=field(fields,'periodMode','Période du loyer','text',[['month','Mois complet'],['custom','Période personnalisée']]);
   const period=field(fields,'period','Mois et année','month');period.value=localDate().slice(0,7);
+  period.pattern='[0-9]{4}-(0[1-9]|1[0-2])';
+  period.placeholder='AAAA-MM';
   const periodStart=field(fields,'periodStart','Du','date');
   const periodEnd=field(fields,'periodEnd','Au','date');
   const sourceAccount=field(fields,'accountId','Compte ou caisse','text',[]);
@@ -766,7 +768,7 @@ function entry(parent){
   const behavior=()=>currentCategory()?.behavior || ({loyer:'rent',caution:'deposit'})[category.value];
   const selectionKey=u=>data.sites?u.bienId:u.num;
   const rentalKey=u=>u.bailId || 'legacy';
-  let lastSuggestedAmount='';
+  let lastSuggestedAmount='',lastRentalMonth;
   function suggestCycle(){
    if(periodMode.value!=='custom' || periodStart.value || periodEnd.value)return;
    const day=data.cycles?.[tenant.value];
@@ -807,6 +809,7 @@ function entry(parent){
    if(!rent && !caution)return;
    const previousUnit=unit.value;
    const monthly=periodMode.value==='month';
+   if(rent && monthly)lastRentalMonth=period.value;
    const from=monthly?period.value && period.value+'-01':periodStart.value;
    const arrivesBeforePeriodEnd=u=>monthly?(!period.value || u.arrivee.slice(0,7)<=period.value):
     (!periodEnd.value || u.arrivee<=periodEnd.value);
@@ -914,7 +917,11 @@ function entry(parent){
    updateRequiredMarks(f);
   };
   date.onchange=()=>{if(behavior()==='deposit')showRentals();};
-  period.onchange=periodMode.onchange=periodStart.onchange=periodEnd.onchange=()=>{showRentals(true);updateRequiredMarks(f);};
+  const refreshRentalPeriod=()=>{showRentals(true);updateRequiredMarks(f);};
+  periodMode.onchange=periodStart.onchange=periodEnd.onchange=refreshRentalPeriod;
+  period.oninput=period.onchange=()=>{
+   if(period.value!==lastRentalMonth && period.validity.valid)refreshRentalPeriod();
+  };
   description.oninput=()=>description.setCustomValidity(description.required && !description.value.trim()?'Saisissez une description.':'');
   let restoredRequest=savedDraft?.userId===user?.id?savedDraft.pending:null;
   const restoration=entryShortcut ?? (savedDraft?.userId===user?.id?savedDraft.values:null);
