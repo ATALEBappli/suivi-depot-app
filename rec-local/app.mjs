@@ -236,6 +236,9 @@ Object.assign(messages,financeMessages,{
  STALE_USER:'Le compte a changé. Actualisez la liste avant de le modifier.',
  INVALID_COUNT:'Vérifiez le montant compté, le commentaire et le traitement de l’écart.',
  COUNT_STALE:'Le comptage ne correspond plus au cycle ouvert. Actualisez la synthèse.',
+ COUNT_CONFIRMATION_REQUIRED:'Confirmez le montant ou la clôture pour continuer.',
+ OPENING_REASON_REQUIRED:'Indiquez le motif de correction de la caisse de départ.',
+ AMBIGUOUS_TEST_DATA:'Une donnée sans preuve TEST bloque ce plan. Vérifiez le rapport de remise à zéro.',
  ACCOUNT_LOCKED:'Ce paramètre est protégé par une ouverture, des mouvements, un comptage ou une clôture.',
  INVALID_CHANGE:'La modification est identique ou incompatible avec les données de l’opération.',
  OPERATION_CANCELLED:'L’opération est déjà annulée.'
@@ -316,28 +319,28 @@ function overview(parent){
     metric(values,'Sorties de caisse',fm(c.out),'error','large');
     if(c.regularizations)metric(values,'Régularisations',fm(c.regularizations));
     metric(values,'Caisse théorique',c.openingComplete?fm(c.theoretical):'Solde incomplet');
-    metric(values,'Caisse réelle comptée',c.count?fm(c.count.real):'Aucun comptage','','medium');
-    if(c.count){
-     const difference=c.count.difference;
-     metric(values,'Écart au comptage',fm(difference),difference===0?'success':difference<0?'error':'warning','xl');
-     node('p','Dernier comptage · '+frenchDate(c.count.createdAt),card);
-     if(c.stale)node('p','⚠ Des mouvements ont été enregistrés depuis ce comptage.',card,{'data-tone':'warning'});
+    const latest=c.draft ?? c.count;
+    metric(values,'Caisse à date',latest?fm(latest.real):'Aucun comptage','','large');
+    if(latest){
+     metric(values,'Écart au comptage',cashDifference(latest.difference,c.currency),
+      latest.difference===0?'success':latest.difference<0?'error':'warning','xl');
+     node('p','Dernier comptage · '+frenchDate(latest.countedAt ?? latest.createdAt),card);
+     if(c.draft?c.draftStale:c.stale)node('p','Un nouveau comptage est nécessaire avant validation.',card,{'data-tone':'warning'});
     }
     node('p','Dernière clôture · '+(c.closure?frenchDate(c.closure.createdAt):'Aucune'),card);
-    if(c.draft)node('p','Comptage à valider · '+fm(c.draft.real)+' · '+frenchDate(c.draft.createdAt),card);
-    const countAction=action(card,user.role==='manager'?'Renseigner un comptage':'Compter la caisse',()=>countCash(c,account,persist));
-    const closeAction=action(card,'Clôturer la caisse',()=>editDialog('Clôturer '+account.label,form=>{
-     node('p','La clôture conserve les montants du cycle et le dernier comptage validé. Elle est définitive.',form);
-     return ()=>({action:'close',accountId:c.accountId,countId:c.count.eventId});
-    },persist,'Confirmer la clôture'));
-    countAction.disabled=user.role==='reader' || !account.active || !c.openingComplete;
-    closeAction.disabled=user.role!=='admin' || !account.active || !c.count || c.stale || c.count.revision<=c.frontier;
-    if(countAction.disabled || closeAction.disabled)node('p',
-     user.role==='reader'?'Votre rôle permet la consultation.':
-     user.role==='manager'?'La validation et la clôture sont réservées à un administrateur.':
-     !account.active?'Cette caisse est inactive.':
-     !c.openingComplete?'Renseignez le solde initial pour commencer le rapprochement.':
-     'La clôture nécessite un comptage validé pour le cycle ouvert, sans mouvement ultérieur.',card);
+    if(c.canInitialize && user.role==='admin' && account.active)
+     action(card,'Renseigner la caisse de départ',()=>initializeCash(c,account,persist));
+    if(c.draft){
+     node('p','Comptage en attente de validation.',card);
+     if(user.role==='admin' && account.active && !c.draftStale)
+      action(card,'Valider l’écart',()=>reviewCash(c,account,persist));
+    }
+    const countAction=action(card,latest?'Modifier la caisse à date':'Renseigner la caisse à date',()=>countCash(c,account,persist));
+    countAction.disabled=!['admin','manager'].includes(user.role) || !account.active || !c.openingComplete;
+    const closeAction=action(card,'Clôturer la caisse',()=>closeCash(c,account,persist));
+    closeAction.disabled=user.role!=='admin' || !account.active || !c.count || !!c.draft || c.stale || c.count.revision<=c.frontier;
+    if(user.role!=='admin')node('p','La régularisation et la clôture sont réservées à un administrateur.',card);
+    else if(closeAction.disabled && c.openingComplete)node('p','Pour clôturer, faites valider un comptage du cycle en cours, sans mouvement ultérieur.',card);
     action(card,'Historique des comptages et clôtures',()=>cashHistory(c.accountId,account.label));
    }
    const banks=accounts.filter(a=>a.currency===currency && a.type==='bank');
@@ -347,13 +350,13 @@ function overview(parent){
     rows.reduce((total,a)=>total+balances.get(a.id).cents,0):null;
    const bankTotal=sum(banks);
    const theoretical=sum(accounts.filter(a=>a.currency===currency));
-   const canTotal=bankTotal!==null && cash.length && cash.every(c=>c.count);
+   const canTotal=bankTotal!==null && cash.length && cash.every(c=>c.draft || c.count);
    const capital=type=>data.loanTotals?.[currency]?.[type] ?? 0;
    const credits=capital('loanGranted'), debts=capital('borrowing');
    const totals=node('div',null,area,{class:'metrics'});
    metric(totals,'Total bancaire',bankTotal===null?'Solde incomplet':fm(bankTotal));
    metric(totals,'Trésorerie totale théorique',theoretical===null?'Solde incomplet':fm(theoretical),'','large');
-   metric(totals,'Trésorerie au dernier comptage réel',canTotal?fm(bankTotal+cash.reduce((total,c)=>total+c.count.real,0)):'Comptage ou solde manquant','',
+   metric(totals,'Trésorerie au dernier comptage réel',canTotal?fm(bankTotal+cash.reduce((total,c)=>total+(c.draft ?? c.count).real,0)):'Comptage ou solde manquant','',
     'medium');
    metric(totals,'On me doit',fm(credits),'success','large');
    metric(totals,'Je dois',fm(debts),'error','large');
@@ -363,44 +366,64 @@ function overview(parent){
  });
  void reload();
 }
+const cashDecision=decision=>({adjust:'Écart régularisé','count-only':'Comptage seul',balanced:'Caisse équilibrée'})[decision] ?? '—';
+function cashDifference(cents,currency){
+ const amount=currencyMoney(Math.abs(cents)/100,currency);
+ return cents===0?'Caisse équilibrée':cents<0?'Il manque '+amount:'Vous avez '+amount+' en plus';
+}
+function cashAmount(form,currency,label){
+ const amount=numeric(form,'amount',label+' ('+currency+')');
+ amount.inputMode='decimal';
+ const formatted=node('p','',form);
+ amount.addEventListener('input',()=>{
+  formatted.textContent=amount.value===''?'':currencyMoney(Number(amount.value),currency);
+ });
+ return amount;
+}
+function initializeCash(c,account,persist){
+ editDialog('Caisse de départ · '+account.label,form=>{
+  const amount=cashAmount(form,c.currency,'Montant initial');
+  const date=input(form,'date','Date de référence',todayAtParis(),'date');
+  date.max=todayAtParis();
+  return ()=>({action:'initialize',accountId:c.accountId,amount:Number(amount.value),date:date.value});
+ },persist,'Confirmer la caisse de départ','Je confirme le montant et la date de départ.');
+}
 function countCash(c,account,persist){
- editDialog('Comptage · '+account.label,form=>{
-  const manager=user.role==='manager';
-  const amount=numeric(form,'amount','Montant réellement compté ('+c.currency+')',c.draft?.real!==undefined?c.draft.real/100:null);
-  const extra=node('div',null,form);extra.hidden=true;
-  const explanation=node('p','',extra);
-  const comment=input(extra,'comment','Commentaire','','text',null,true);
+ editDialog('Caisse à date · '+account.label,form=>{
+  const last=c.draft ?? c.count;
+  if(last)node('p','Dernier montant · '+currencyMoney(last.real/100,c.currency),form);
+  const amount=cashAmount(form,c.currency,'Montant réellement disponible');
+  node('p','Date et heure · '+frenchDate(new Date().toISOString()),form);
+  node('p','Souhaitez-vous confirmer ce montant ?',form);
+  return ()=>({action:'draft',accountId:c.accountId,amount:Number(amount.value)});
+ },persist,'Confirmer le comptage','Je confirme avoir vérifié et compté la totalité de l’argent disponible dans la caisse.');
+}
+function reviewCash(c,account,persist){
+ editDialog('Valider l’écart · '+account.label,form=>{
+  node('p',cashDifference(c.draft.difference,c.currency),form,{'data-tone':c.draft.difference<0?'error':'warning'});
+  const comment=input(form,'comment','Commentaire');
   comment.maxLength=300;
-  const decision=input(extra,'decision','Traitement de l’écart','','text',[
-   ['','Choisir une décision'],['adjust','Prendre en compte l’écart'],['count-only','Conserver uniquement le comptage']
-  ],true);
-  let balanceAccepted=false, differenceAccepted=false;
-  amount.oninput=()=>{
-   extra.hidden=true;comment.required=false;decision.required=false;
-   comment.parentElement.hidden=decision.parentElement.hidden=false;
-   decision.value='';balanceAccepted=false;differenceAccepted=false;
-  };
-  return ()=>{
-   const value=Number(amount.value), difference=Math.round(value*100)-c.theoretical;
-   if(manager)return {action:'draft',accountId:c.accountId,amount:value};
-   if(difference!==0 && !differenceAccepted){
-    extra.hidden=false;comment.required=decision.required=true;
-    explanation.textContent='Écart · '+currencyMoney(difference/100,c.currency);
-    differenceAccepted=true;
-    comment.focus();
-    throw Error('Renseignez le commentaire et choisissez le traitement de l’écart.');
-   }
-   if(difference===0 && !balanceAccepted){
-    balanceAccepted=true;
-    extra.hidden=false;comment.parentElement.hidden=decision.parentElement.hidden=true;
-    explanation.textContent='Le comptage est équilibré. Confirmez avec le bouton Valider.';
-    throw Error('Confirmez le comptage.');
-   }
-   if(difference && (!comment.value.trim() || !decision.value))throw Error('Indiquez le motif et la décision.');
-   return {action:'validate',accountId:c.accountId,amount:value,theoretical:c.theoretical,
-    comment:difference?comment.value.trim():'',decision:difference?decision.value:'balanced'};
-  };
- },persist,user.role==='manager'?'Enregistrer le comptage':'Valider');
+  const choices=node('fieldset',null,form);
+  node('legend','Traitement de l’écart',choices);
+  for(const [value,label] of [['adjust','Corriger le solde de la caisse'],['count-only','Conserver uniquement le comptage']]){
+   const row=node('label',null,choices,{class:'cash-choice'});
+   node('input',null,row,{type:'radio',name:'decision',value,required:true});
+   row.append(label);
+  }
+  return ()=>({action:'validate',accountId:c.accountId,countId:c.draft.eventId,theoretical:c.theoretical,
+   decision:form.elements.decision.value,comment:comment.value.trim()});
+ },persist,'Valider le traitement');
+}
+function closeCash(c,account,persist){
+ editDialog('Clôturer · '+account.label,form=>{
+  const fm=cents=>currencyMoney(cents/100,c.currency);
+  table(form,['Récapitulatif','Montant'],[
+   ['Caisse de départ',fm(c.start)],['Entrées',fm(c.in)],['Sorties',fm(c.out)],['Caisse théorique',fm(c.theoretical)],
+   ['Dernier comptage réel',fm(c.count.real)],['Écart lors du comptage',fm(c.count.difference)],
+   ['Décision',cashDecision(c.count.decision)]
+  ]);
+  return ()=>({action:'close',accountId:c.accountId,countId:c.count.eventId});
+ },persist,'Confirmer la clôture','Je confirme la clôture de cette caisse.');
 }
 function cashHistory(accountId,label){
  editDialog('Historique · '+label,form=>{
@@ -413,12 +436,14 @@ function cashHistory(accountId,label){
    for(const row of data.events){
     const block=node('details',null,list);
     node('summary',({close:'Clôture',validate:'Comptage validé',draft:'Comptage à valider'})[row.action]+' · '+frenchDate(row.createdAt),block);
-    for(const [name,value] of [['Caisse de départ',row.start],['Entrées',row.in],['Sorties',row.out],['Régularisations',row.regularizations],
+    for(const [name,value] of [['Montant précédemment compté',row.previousReal ?? undefined],['Caisse de départ',row.start],['Entrées',row.in],['Sorties',row.out],['Régularisations',row.regularizations],
      ['Théorique',row.theoretical],['Réelle',row.real],['Écart',row.difference]]){
      if(value!==undefined)node('p',name+' · '+currencyMoney(value/100,row.currency),block);
     }
     if(row.comment)node('p',row.comment,block);
-    node('p',({adjust:'Écart régularisé','count-only':'Comptage seul',balanced:'Comptage équilibré'})[row.decision] ?? '',block);
+    if(row.decision)node('p',cashDecision(row.decision),block);
+    if(row.actor)node('p','Auteur · '+row.actor.replace(/^local:/,'Compte REC '),block);
+    node('p','Identifiant · '+(row.countId ?? row.eventId),block);
    }
    more.hidden=data.nextOffset===null;offset=data.nextOffset;
   }
@@ -1037,14 +1062,23 @@ function action(parent,label,fn,attrs={}){
 const siteName=(sites,id)=>(sites ?? []).find(s=>s.id===id)?.nom ?? id ?? 'Site non déterminé';
 const siteOptions=(sites,financial=false)=>[['','Tous'],...(sites ?? []).map(s=>[s.id,s.nom]),
  ...(financial?[['none','Sans site'],['unknown','Site non déterminé']]:[])];
-function editDialog(title,build,save,confirmLabel='Enregistrer'){
+function editDialog(title,build,save,confirmLabel='Enregistrer',confirmation){
  const dialog=node('dialog',null,view);
  dialog.addEventListener('close',()=>dialog.remove(),{once:true});
  node('h3',title,dialog);
  const form=node('form',null,dialog);
  const read=build(form);
+ const check=confirmation?node('input',null,node('label',null,form,{class:'cash-choice'}),{type:'checkbox',required:true}):null;
+ if(check)check.parentElement.append(confirmation);
  const status=node('p','',form,{role:'alert'});
  const submit=save?node('button',confirmLabel,form,{type:'submit'}):null;
+ if(check){
+  submit.disabled=true;
+  form.addEventListener('input',event=>{
+   if(event.target!==check)check.checked=false;
+   submit.disabled=!check.checked;
+  });
+ }
  const cancel=action(form,save?'Annuler':'Fermer',()=>dialog.close());
  let attempt=null;
  if(save)form.addEventListener('submit',async e=>{
@@ -1055,7 +1089,9 @@ function editDialog(title,build,save,confirmLabel='Enregistrer'){
   const guard=e=>e.preventDefault();
   dialog.addEventListener('cancel',guard);
   try{
-   const data=read(), key=JSON.stringify(data);
+   const data=read();
+   if(check)data.confirmed=check.checked;
+   const key=JSON.stringify(data);
    if(attempt?.key!==key)attempt={key,requestId:crypto.randomUUID()};
    const afterSave=await save(data,attempt.requestId);
    if(!dialog.isConnected)return;
@@ -1065,7 +1101,7 @@ function editDialog(title,build,save,confirmLabel='Enregistrer'){
     void afterSave();
    }
   }catch(e){status.dataset.tone='error';status.textContent='✕ Erreur — '+e.message;}
-  finally{submit.disabled=cancel.disabled=false;dialog.removeEventListener('cancel',guard);}
+  finally{submit.disabled=Boolean(check && !check.checked);cancel.disabled=false;dialog.removeEventListener('cancel',guard);}
  });
  dialog.showModal();
 }
@@ -1434,12 +1470,19 @@ function configureTreasury(parent){
      const confirm=node('input',null,confirmation,{type:'checkbox'});
      const changesOpening=()=>record && (date.value!==(record.opening?.date ?? '') ||
       (amount.value===''?null:Number(amount.value))!==(record.opening?record.opening.cents/100:null));
-     function updateConfirmation(){confirmation.hidden=!changesOpening();confirm.required=!confirmation.hidden;}
+     const reason=record?.type==='cash' && record.opening && !amount.disabled?
+      input(form,'openingReason','Motif de la correction','','text',null,true):null;
+     if(reason)reason.maxLength=300;
+     function updateConfirmation(){
+      confirmation.hidden=!changesOpening();confirm.required=!confirmation.hidden;
+      if(reason){toggle(reason,!confirmation.hidden);reason.required=!confirmation.hidden;}
+     }
      amount.oninput=date.oninput=updateConfirmation;updateConfirmation();
      extra=()=>{
       if(Boolean(amount.value)!==Boolean(date.value))throw Error('Indiquez le solde initial et sa date.');
       return {type:type.value,currency:currency.value,ownerId:owner.value,
-       opening:date.value?{date:date.value,amount:Number(amount.value)}:null,confirmOpening:confirm.checked};
+       opening:date.value?{date:date.value,amount:Number(amount.value)}:null,confirmOpening:confirm.checked,
+       ...(reason?.required?{openingReason:reason.value.trim()}:{})};
      };
     }
     if(kind==='meter'){
@@ -1484,8 +1527,41 @@ function settings(parent){
   ['Catégories',body=>enabled?configureCategories(body):node('p',messages.REC_BACKEND_DISABLED,body)],
   ['Trésorerie et références',body=>enabled?configureTreasury(body):node('p',messages.REC_BACKEND_DISABLED,body)],
   ['Sites',body=>enabled?configureSites(body):node('p',messages.REC_BACKEND_DISABLED,body)],
-  ['Utilisateurs',users]
+  ['Utilisateurs',users],
+  ...(enabled && user.role==='admin'?[['Campagne TEST',testCampaign]]:[])
  ]);
+}
+function testCampaign(parent){
+ node('p','Vérifiez la sauvegarde privée et faites approuver le plan avant de démarrer la campagne TEST.',parent);
+ const form=node('form',null,parent);
+ const plan=node('textarea',null,node('label','Plan de réinitialisation approuvé',form),{required:true,rows:8,spellcheck:false});
+ const simulation=node('div',null,parent);
+ node('button','Simuler',form,{type:'submit'});
+ plan.oninput=()=>simulation.replaceChildren();
+ formSubmit(form,async()=>{
+  const raw=plan.value;
+  let campaign;
+  try{campaign=JSON.parse(raw);}catch{throw Error('Le plan doit être au format JSON.');}
+  simulation.replaceChildren();
+  const next=await read({...financeScope('test-campaign'),campaign},{force:true});
+  if(!parent.isConnected || raw!==plan.value)return;
+  node('h3','Simulation sans écriture',simulation);
+  node('p','Finance '+next.revision+' → '+next.nextRevision+' · Référentiel '+next.referenceRevision,simulation);
+  node('p',next.counts.transactions+' opérations et '+next.counts.mouvements+' mouvements quitteront la campagne active.',simulation);
+  table(simulation,['Compte','Solde actuel','Départ de campagne'],next.accounts.map(a=>[
+   a.label,currencyMoney(a.before.cents/100,a.currency)+(a.before.hasOpening?'':' · solde incomplet'),
+   a.after?currencyMoney(a.after.cents/100,a.currency)+(a.openingPreserved?' · ouverture conservée':''):'À renseigner'
+  ]));
+  node('p','Empreinte de la simulation · '+next.fingerprint,simulation);
+  action(simulation,'Démarrer la nouvelle campagne TEST',()=>editDialog('Démarrer la campagne TEST',dialog=>{
+   node('p','Le journal précédent reste archivé. Les calculs de la nouvelle campagne partent des ouvertures approuvées.',dialog);
+   return ()=>({action:'start-test-campaign',plan:campaign,fingerprint:next.fingerprint});
+  },async(command,requestId)=>{
+   requireCurrent(next);
+   await api({action:'finance.write',requestId,expectedRevision:next.revision,command});
+   return ()=>{simulation.replaceChildren();plan.value='';};
+  },'Confirmer le démarrage','Je confirme la sauvegarde privée, la simulation et les soldes approuvés.'));
+ });
 }
 function properties(parent){
  node('h2','Biens et locataires',parent);

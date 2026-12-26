@@ -1,0 +1,19 @@
+﻿Scénario;Intitulé;Date;Profil;Appareil;Statut;Résultat observé;Preuve ou anomalie
+REC-01;Authentification et droits;;;;À exécuter;;
+REC-02;Ouvertures et soldes;;;;À exécuter;;
+REC-03;Loyer et période du bail;;;;À exécuter;;
+REC-04;Caution reçue et rendue;;;;À exécuter;;
+REC-05;Maintenance et construction;;;;À exécuter;;
+REC-06;Charges et impôts;;;;À exécuter;;
+REC-07;Donation, aide et divers;;;;À exécuter;;
+REC-08;Retrait, dépôt et virement;;;;À exécuter;;
+REC-09;Change EUR/DZD;;;;À exécuter;;
+REC-10;Prêt, emprunt et remboursements;;;;À exécuter;;
+REC-11;Comptages équilibrés;;;;À exécuter;;
+REC-12;Écarts et contrôle de fraîcheur;;;;À exécuter;;
+REC-13;Régularisation et clôture;;;;À exécuter;;
+REC-14;Caisse de départ du nouveau cycle;;;;À exécuter;;
+REC-15;Corrections, annulation et historique;;;;À exécuter;;
+REC-16;Paramétrage et utilisateurs;;;;À exécuter;;
+REC-17;Filtres, synthèses et exports;;;;À exécuter;;
+REC-18;Ergonomie et non-régression;;;;À exécuter;;
