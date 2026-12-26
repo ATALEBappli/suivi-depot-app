@@ -543,7 +543,7 @@ test('EVO-008 : périodes inclusives, loyer partiel, caution et loyer du bien in
  };
  const unit=ref('logement',{siteId:'depot',numero:'01',type:'F2',actif:true,loyerReference:45000,cautionReference:90000}).logements[0];
  const tenant=ref('locataire',{nom:'Fictif'}).locataires[0];
- const bail=ref('bail',{logementId:unit.id,locataireId:tenant.id,statut:'actif',arrivee:'2025-01-01',loyer:42000,cautionPrevue:84000}).baux[0];
+ const bail=ref('bail',{logementId:unit.id,locataireId:tenant.id,statut:'actif',arrivee:'2024-01-01',loyer:42000,cautionPrevue:84000}).baux[0];
  const changed=ref('logement',{...unit,loyerReference:47000,cautionReference:94000});
  assert.equal(changed.logements[0].cautionReference,94000);
  assert.equal(changed.baux[0].cautionPrevue,84000);
@@ -560,6 +560,94 @@ test('EVO-008 : périodes inclusives, loyer partiel, caution et loyer du bien in
  assert.equal(f.preview({...draft,category:'caution'}).error,'INVALID_FINANCE');
  assert.equal(f.preview({...f.misc('out',100),description:'   '}).error,'INVALID_FINANCE');
  assert.equal(f.preview({...f.misc('out',100),activity:'headm',category:'construction',subcategoryId:'construction-1',description:''}).error,'INVALID_FINANCE');
+});
+
+test('ANO-004 : Commun est collectif, les anciens identifiants et écritures restent valides',()=>{
+ const f=functionalV1();
+ // Journal antérieur avec un Commun renommé et deux caisses associées à des personnes.
+ const record=(id,kind,label,extra={})=>({id,kind,label,active:true,...extra});
+ const opening={date:'2025-01-01',cents:10000};
+ const legacyRecords=[
+  record('shared','owner','Titulaire historique'),record('owner-commun','owner','COMMUN'),
+  record('cash-dzd','account','Espèces DZD',{ownerId:'shared',type:'cash',currency:'DZD',opening}),
+  record('euro-configure','account','Caisse espèces EUR',{ownerId:'shared',type:'cash',currency:'EUR'}),
+  record('banque-ancienne','account','Banque fictive',{ownerId:'shared',type:'bank',currency:'DZD',opening})
+ ];
+ f.r.tables.rec_finance_commits=[['request_id','payload_json','created_at','actor'],
+  ['reglages-historiques',JSON.stringify({kind:'treasury-settings',records:legacyRecords,categories:[]}),v1Day,'admin']];
+ const original=JSON.stringify(f.r.tables);
+ const bank=f.read('bank'), settings=f.read('settings'), collective=bank.records.find(r=>r.ownerType==='collective');
+ assert.equal(collective.id,'owner-commun');
+ assert.equal(collective.label,'Commun');
+ assert.equal(bank.records.find(r=>r.id==='shared').ownerType,undefined);
+ assert.deepEqual(bank.records.filter(r=>r.ownerId===collective.id).map(r=>r.id),['cash-dzd','euro-configure']);
+ assert.equal(settings.seedPlan.records.some(r=>r.type==='cash'),false);
+ assert.equal(JSON.stringify(f.r.tables),original);
+ assert.equal(f.configure({seed:true}).ok,true);
+ const newOwner=record('owner-nouveau','owner','Nouveau titulaire');
+ assert.equal(f.configure({record:newOwner}).ok,true);
+ assert.equal(f.configure({record:record('owner-double','owner',' commun ')}).ok,false);
+ assert.equal(f.configure({record:{...collective,active:false}}).ok,false);
+ const account=f.read('settings').records.find(r=>r.id==='banque-ancienne');
+ const income={direction:'in',activity:'famille',category:'misc-in',operationDate:v1Day,amount:50,
+  description:'Recette fictive',siteId:'',accountId:account.id};
+ f.save(income);
+ const originalBank=f.read('bank',{accountId:account.id});
+ const move={record:{...account,ownerId:collective.id,opening:{date:opening.date,amount:100}}};
+ assert.equal(signed(f.r,{action:'finance.configure',expectedRevision:f.read('bank').revision,
+  requestId:randomUUID(),...move},'manager').error,'FORBIDDEN');
+ const revision=f.read('bank').revision, requestId=randomUUID();
+ assert.equal(f.configure(move,revision,requestId).ok,true);
+ assert.equal(f.configure(move,revision,requestId).replayed,true);
+ assert.equal(f.configure({record:newOwner},revision).error,'STALE_REVISION');
+ const commonBank=f.read('bank',{ownerId:collective.id});
+ assert.equal(commonBank.records.find(r=>r.id===account.id).ownerId,collective.id);
+ assert.deepEqual(commonBank.balances.find(b=>b.accountId===account.id),originalBank.balances.find(b=>b.accountId===account.id));
+ assert.deepEqual(commonBank.history,originalBank.history);
+ const cash=f.read('settings').records.find(r=>r.id==='cash-dzd');
+ assert.equal(f.configure({record:{...cash,opening:{date:opening.date,amount:100},ownerId:newOwner.id}}).error,'ACCOUNT_LOCKED');
+ assert.equal(f.configure({record:record('cash-eur-double','account','Caisse espèces EUR',{
+  ownerId:collective.id,currency:'EUR',type:'cash'})}).ok,false);
+});
+
+test('ANO-005 : le bail suit le mois ou la période, le paiement conserve sa propre date comptable',()=>{
+ const f=financeLot();
+ const ref=(action,data)=>{
+  const prior=signed(f.r,{action:'v2.read'});
+  const result=signed(f.r,{action:'v2.write',expectedRevision:prior.revision,
+   requestId:randomUUID(),command:{action,data}});
+  assert.equal(result.ok,true,JSON.stringify(result));return signed(f.r,{action:'v2.read'}).state;
+ };
+ const unit=ref('logement',{siteId:'depot',numero:'01',type:'F2',actif:true}).logements[0];
+ const former=ref('locataire',{nom:'Ancien fictif'}).locataires[0];
+ const current=ref('locataire',{nom:'Nouveau fictif'}).locataires[1];
+ const lease=(t,arrivee,depart)=>ref('bail',{logementId:unit.id,locataireId:t.id,
+  statut:depart?'termine':'actif',arrivee,depart,loyer:15000}).baux.at(-1);
+ const old=lease(former,'2025-04-15','2025-07-14'), active=lease(current,'2025-07-14',null);
+ const draft={direction:'in',activity:'depot',category:'loyer',operationDate:'2025-10-10',period:'2025-06',
+  amount:11000,description:'Paiement partiel fictif',bienId:unit.id,bailId:old.id,accountId:'cash-dzd'};
+ for(const operationDate of ['2025-10-10','2025-06-05','2025-03-31']){
+  const result=f.preview({...draft,operationDate});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.transaction.bailId,old.id);
+  assert.equal(result.transaction.periodStart,'2025-06-01');
+  assert.equal(result.transaction.operationDate,operationDate);
+  assert.equal(result.transaction.amount,11000);
+ }
+ assert.equal(f.preview({...draft,operationDate:'2024-12-31'}).error,'INVALID_ACCOUNT');
+ assert.equal(f.preview({...draft,bailId:active.id}).error,'INVALID_REFERENCE');
+ assert.equal(f.preview({...draft,period:'2025-08'}).error,'INVALID_REFERENCE');
+ assert.equal(f.preview({...draft,period:undefined,periodStart:'2025-07-14',periodEnd:'2025-08-13'}).error,'INVALID_REFERENCE');
+ assert.equal(f.preview({...draft,period:'2025-07',bailId:undefined}).error,'INVALID_REFERENCE');
+ assert.equal(f.preview({...draft,period:'2025-07',bailId:active.id}).ok,true);
+ const body=f.save(draft);
+ assert.equal(f.write(body).replayed,true);
+ const posted=f.lookup(body);
+ assert.equal(posted.bailId,old.id);
+ assert.equal(posted.movements[0].accountId,'cash-dzd');
+ assert.equal(f.command({action:'correct',operationId:posted.operationId,operationDate:'2025-11-03',reason:'Date réelle fictive'}).ok,true);
+ assert.equal(f.lookup(body).period,'2025-06');
+ assert.equal(f.lookup(body).bailId,old.id);
 });
 
 test('EVO-010 : rapprochement et clôture immuable, continuité et indépendance des devises',()=>{

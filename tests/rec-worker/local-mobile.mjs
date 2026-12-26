@@ -50,7 +50,7 @@ try{
      ref('logement',{siteId:'headm',numero:'L01',type:'Local',actif:true,disponibilite:'construction'});
      let state=ref('locataire',{nom:'Fictif',prenom:'Camille'});
      for(const logement of state.logements.slice(0,2))state=ref('bail',{
-      logementId:logement.id,locataireId:state.locataires[0].id,statut:'actif',arrivee:'2025-01-01',loyer:18000
+      logementId:logement.id,locataireId:state.locataires[0].id,statut:'actif',arrivee:'2025-03-20',loyer:18000
      });
      r.tables.transactions.splice(1);
      r.tables.transactions.push(['Entrée','2026-11-20',1000,'APP','Historique fictif','APP 01','Fictif','','2026-11','cash','']);
@@ -118,6 +118,7 @@ try{
       const field=name=>page.locator(`#view [name="${name}"]`);
       const fits=()=>page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth);
       const shot=async label=>{if(screenshotDir && width!==320 && name==='chromium')await page.screenshot({path:join(screenshotDir,`${label}-${width}.png`),fullPage:true});};
+      const today=new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Paris'});
       await page.goto(localOrigin);
       await page.locator('#login-form [name=username]').fill(username);
       await page.locator('#login-form [name=password]').fill(password);
@@ -193,11 +194,12 @@ try{
       assert.equal(await field('siteId').inputValue(),'headm');
       assert.equal(await field('siteId').isDisabled(),true);
       await field('category').selectOption('headm-loyer');
-      const today=new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Paris'});
       await page.getByText('Options complémentaires',{exact:true}).click();
       await field('operationDate').fill(today);
       await field('bienId').selectOption(state.logements[1].id);
-      await field('period').fill(today.slice(0,7));
+      const nextMonth=new Date(today.slice(0,7)+'-01T00:00:00Z');
+      nextMonth.setUTCMonth(nextMonth.getUTCMonth()+1);
+      await field('period').fill(nextMonth.toISOString().slice(0,7));
       for(const name of ['operationDate','period']){
        assert.equal(await field(name).evaluate(input=>{
         const bounds=input.getBoundingClientRect(), parent=input.parentElement.getBoundingClientRect(), form=input.form.getBoundingClientRect();
@@ -370,9 +372,75 @@ try{
       await click('Fermer');
       assert.equal(await fits(),true);
       await shot('synthese-caisse');
+
+      await click('Paramétrage');
+      await click('Trésorerie et références');
+      await page.getByText('Titulaire collectif',{exact:true}).waitFor();
+      await click('Ajouter · Titulaires');
+      await field('label').fill('Titulaire individuel fictif');
+      await click('Enregistrer');
+      await page.getByText('Titulaire individuel fictif',{exact:true}).waitFor();
+      await page.locator('details[data-owner="personal"] > summary').click();
+      await click('Modifier BADR – Compte chèque');
+      await field('ownerId').selectOption('shared');
+      await click('Enregistrer');
+      await page.locator('dialog').waitFor({state:'detached'});
+      await page.locator('details[data-owner="shared"] > summary').click();
+      await page.locator('details[data-owner="shared"]').getByRole('button',{name:'Modifier BADR – Compte chèque'}).waitFor();
+      await click('Modifier Caisse espèces DZD');
+      assert.equal(await field('ownerId').inputValue(),'shared');
+      assert.equal(await field('ownerId').isDisabled(),true);
+      assert.equal(await field('openingAmount').isDisabled(),true);
+      await click('Annuler');
+      await click('Banque');
+      await field('owner').selectOption('shared');
+      await page.locator('details[data-owner="shared"] > summary').waitFor();
+
+      state=ref('locataire',{nom:'Ancien fictif'});
+      const former=state.locataires.at(-1);
+      state=ref('bail',{logementId:state.logements[1].id,locataireId:former.id,statut:'termine',
+       arrivee:'2025-01-15',depart:'2025-03-20',loyer:17000});
+      const ended=state.baux.find(b=>b.locataireId===former.id);
+      await click('Saisie');
+      await click('Actualiser');
+      await page.getByText('Options complémentaires',{exact:true}).click();
+      await field('operationDate').fill('2025-01-10');
+      await field('activity').selectOption('headm-locatif');
+      await field('category').selectOption('headm-loyer');
+      await field('period').fill('2025-02');
+      await field('bienId').selectOption(ended.logementId);
+      await field('bailId').selectOption(ended.id);
+      assert.equal(await field('amount').inputValue(),'17000');
+      await field('amount').fill('16001');
+      await field('description').fill('Arriéré fictif');
+      const readsBeforeDates=businessReads.length;
+      for(const date of ['2025-07-14','2025-02-20','2025-06-30']){
+       await field('operationDate').fill(date);
+       assert.equal(await field('bienId').inputValue(),ended.logementId);
+       assert.equal(await field('bailId').inputValue(),ended.id);
+       assert.equal(await field('period').inputValue(),'2025-02');
+       assert.equal(await field('amount').inputValue(),'16001');
+       assert.equal(await field('description').inputValue(),'Arriéré fictif');
+      }
+      assert.equal(businessReads.length,readsBeforeDates);
+      await field('period').fill('2025-03');
+      assert.equal(await field('bailId').locator('option[value]:not([value=""])').count(),2);
+      assert.equal(await field('bailId').inputValue(),ended.id);
+      await field('period').fill('2025-04');
+      await page.getByText(/Le bien ou le bail sélectionné ne correspond pas/).waitFor();
+      assert.equal(await field('bailId').inputValue(),'');
+      await field('period').fill('2025-02');
+      await field('bailId').selectOption(ended.id);
+      await record();
+      const historical=r.api._recFinanceState_(false).transactions.find(t=>t.description==='Arriéré fictif');
+      assert.equal(historical.bailId,ended.id);
+      assert.equal(historical.period,'2025-02');
+      assert.equal(historical.operationDate,'2025-06-30');
+      assert.equal(historical.amount,16001);
+      assert.equal(await fits(),true);
       assert.equal(JSON.stringify(r.tables.transactions),legacy);
       assert.deepEqual(errors,[]);
-      console.log(`OK ${name} ${width}px — gestion locative, catalogue, reprise, sources séparées, préconfiguration, change, charge et remboursement`);
+      console.log(`OK ${name} ${width}px — recette V1, titulaire Commun et paiement historique`);
      }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
     }finally{await context.close();}
    }

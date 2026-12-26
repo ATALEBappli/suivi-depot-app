@@ -61,7 +61,7 @@ dialog input[type="date"]::-webkit-date-and-time-value{min-inline-size:0;text-al
 input[type="date"],input[type="month"]{display:block;width:100%;min-width:0;max-width:100%;inline-size:100%;box-sizing:border-box}
 input[type="date"]::-webkit-date-and-time-value,input[type="month"]::-webkit-date-and-time-value{text-align:left;min-width:0}
 form label,fieldset{min-width:0}
-.field-error{display:block;color:#952c20;font-size:.88rem}
+.field-error,.rental-status:not(:empty){display:block;color:#952c20;font-size:.88rem}
 .required-mark{color:#952c20;margin-inline-start:.25rem}
 .choice-buttons{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center}
 .choice-buttons button{background:#edf3f7;color:#173b52;border-color:#b8cbd8}

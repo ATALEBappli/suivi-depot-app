@@ -722,8 +722,11 @@ function entry(parent){
   const site=field(fields,'siteId','Site','text',[]);
   const unit=field(fields,data.sites?'bienId':'unit','Bien','text',[]);
   const tenant=field(fields,'bailId','Locataire','text',[]);
+  const rentalStatus=node('span','',tenant.parentElement,{class:'rental-status','aria-live':'polite'});
   const periodMode=field(fields,'periodMode','Période du loyer','text',[['month','Mois complet'],['custom','Période personnalisée']]);
   const period=field(fields,'period','Mois et année','month');period.value=localDate().slice(0,7);
+  period.pattern='[0-9]{4}-(0[1-9]|1[0-2])';
+  period.placeholder='AAAA-MM';
   const periodStart=field(fields,'periodStart','Du','date');
   const periodEnd=field(fields,'periodEnd','Au','date');
   const sourceAccount=field(fields,'accountId','Compte ou caisse','text',[]);
@@ -764,6 +767,8 @@ function entry(parent){
   const currentCategory=()=>data.categories.find(c=>c.id===category.value);
   const behavior=()=>currentCategory()?.behavior || ({loyer:'rent',caution:'deposit'})[category.value];
   const selectionKey=u=>data.sites?u.bienId:u.num;
+  const rentalKey=u=>u.bailId || 'legacy';
+  let lastSuggestedAmount='',lastRentalMonth;
   function suggestCycle(){
    if(periodMode.value!=='custom' || periodStart.value || periodEnd.value)return;
    const day=data.cycles?.[tenant.value];
@@ -775,18 +780,24 @@ function entry(parent){
    periodStart.value=start.toISOString().slice(0,10);
    periodEnd.value=end.toISOString().slice(0,10);
    periodEnd.min=periodStart.value;
+   return true;
   }
-  function showTenant(){
+  function showTenant(keepSelection=false){
+   const previous=tenant.value;
    const matches=candidates.filter(u=>selectionKey(u)===unit.value);
-   setOptions(tenant,matches.map(u=>[u.bailId || 'legacy',u.locataire+(matches.length>1 && u.depart?' — sortie '+u.depart:'')]),
-    matches.length===1?{}:{blank:'Choisir un locataire'});
-   const u=matches.find(u=>(u.bailId || 'legacy')===tenant.value);
-   suggestCycle();
-   const rentalStart=periodMode.value==='custom'?periodStart.value:date.value;
-   const suggested=behavior()==='rent'?(u?.loyers?.find(l=>!l.effet || l.effet<=(rentalStart || date.value))?.montant ?? u?.loyer):u?.caution;
-   amount.value=suggested>0?String(suggested):'';
+   const incompatible=keepSelection && previous && !matches.some(u=>rentalKey(u)===previous);
+   setOptions(tenant,matches.map(u=>[rentalKey(u),u.locataire+(matches.length>1 && u.depart?' — sortie '+u.depart:'')]),
+    matches.length===1 && !incompatible?{}:{blank:'Choisir un locataire'});
+   const u=matches.find(u=>rentalKey(u)===tenant.value);
+   const from=periodMode.value==='custom'?periodStart.value:period.value && period.value+'-01';
+   const rentDate=from && u?.arrivee && from<u.arrivee?u.arrivee:from;
+   const suggested=behavior()==='rent'?(u?.loyers?.find(l=>!l.effet || l.effet<=(rentDate || date.value))?.montant ?? u?.loyer):u?.caution;
+   const nextAmount=suggested>0?String(suggested):'';
+   if(!amount.value || amount.value===lastSuggestedAmount)amount.value=nextAmount;
+   lastSuggestedAmount=nextAmount;
+   return Boolean(incompatible);
   }
-  function showRentals(){
+  function showRentals(keepSelection=false){
    const rent=behavior()==='rent',caution=behavior()==='deposit',refund=caution && direction.value==='out';
    for(const control of [unit,tenant])toggle(control,rent || caution);
    toggle(periodMode,rent);
@@ -794,14 +805,27 @@ function entry(parent){
    toggle(periodStart,rent && periodMode.value==='custom');
    toggle(periodEnd,rent && periodMode.value==='custom');
    periodEnd.min=periodStart.value;
+   rentalStatus.textContent='';
    if(!rent && !caution)return;
+   const previousUnit=unit.value;
+   const monthly=periodMode.value==='month';
+   if(rent && monthly)lastRentalMonth=period.value;
+   const from=monthly?period.value && period.value+'-01':periodStart.value;
+   const arrivesBeforePeriodEnd=u=>monthly?(!period.value || u.arrivee.slice(0,7)<=period.value):
+    (!periodEnd.value || u.arrivee<=periodEnd.value);
    candidates=rentals.filter(u=>u.locataire && (!data.sites || u.siteId===site.value) && (u.actif!==false && !['travaux','construction','indisponible'].includes(u.disponibilite) || refund) &&
-    (!u.arrivee || u.arrivee<=date.value) && (rent && periodMode.value==='custom'?
-     (!u.depart || !periodStart.value || periodStart.value<u.depart) && (!u.arrivee || !periodEnd.value || u.arrivee<=periodEnd.value):
-     !u.depart || date.value<u.depart || refund));
-   setOptions(unit,[...new Map(candidates.map(u=>[selectionKey(u),u.num+' — '+u.type]))].sort(([a],[b])=>a.localeCompare(b)),
-    new Set(candidates.map(selectionKey)).size===1?{}:{blank:'Choisir un bien'});
-   showTenant();
+    (rent?(!u.arrivee || arrivesBeforePeriodEnd(u)) && (!u.depart || !from || from<u.depart):
+     (!u.arrivee || u.arrivee<=date.value) && (!u.depart || date.value<u.depart || refund)));
+   const units=new Map(candidates.map(u=>[selectionKey(u),u.num+' — '+u.type]));
+   const incompatibleUnit=keepSelection && previousUnit && !units.has(previousUnit);
+   setOptions(unit,[...units].sort(([a],[b])=>a.localeCompare(b)),
+    units.size===1 && !incompatibleUnit?{}:{blank:'Choisir un bien'});
+   const incompatibleTenant=showTenant(keepSelection);
+   if(rent && suggestCycle())return showRentals(true);
+   if(!rent)return;
+   if(incompatibleUnit || incompatibleTenant)rentalStatus.textContent=
+    'Le bien ou le bail sélectionné ne correspond pas à cette période locative. Vérifiez la période ou choisissez un autre bail.';
+   else if(!units.size)rentalStatus.textContent='Aucun bail ne correspond à cette période locative pour ce site.';
   }
   let eligibleSubs=[];
   function showCategory(){
@@ -809,7 +833,7 @@ function entry(parent){
    eligibleSubs=(c?.subcategories ?? []).filter(s=>typeof s==='string' || s.active && permits(s.sense)).sort((a,b)=>(a.order ?? 0)-(b.order ?? 0));
    setOptions(sub,eligibleSubs.map(s=>typeof s==='string'?[s,s]:[s.id,s.label]),{blank:'Choisir une sous-catégorie'});
    toggle(sub,Boolean(c?.subcategories.length));
-   amount.value='';
+   amount.value='';lastSuggestedAmount='';
    submit.disabled=!(c || currentType()) || Boolean(c?.subcategories.length && !eligibleSubs.length);
    showRentals();showSpecific();
   }
@@ -841,7 +865,8 @@ function entry(parent){
    setAccountOptions(sourceAccount,data,accounts,noChoice?null:'Choisir un compte ou une caisse');
    if(noChoice)sourceAccount.value=accounts[0].id;
    else if(!special() && kind==='cash' && !sourceAccount.value){
-    const shared=accounts.filter(a=>a.ownerId==='shared');
+    const collective=data.records?.find(r=>r.ownerType==='collective') ?? data.records?.find(r=>r.id==='shared');
+    const shared=accounts.filter(a=>a.ownerId===collective?.id);
     if(shared.length===1)sourceAccount.value=shared[0].id;
    }
    toggle(sourceAccount,needsAccount);
@@ -885,10 +910,18 @@ function entry(parent){
   category.onchange=showCategory;
   site.onchange=()=>{showRentals();showSpecific();};
   sourceAccount.onchange=meter.onchange=sub.onchange=currency.control.onchange=payment.control.onchange=showSpecific;
-  unit.onchange=()=>{showTenant();updateRequiredMarks(f);};
-  tenant.onchange=showTenant;
-  date.onchange=periodMode.onchange=periodStart.onchange=periodEnd.onchange=()=>{showRentals();updateRequiredMarks(f);};
-  period.onchange=showTenant;
+  unit.onchange=tenant.onchange=()=>{
+   rentalStatus.textContent='';
+   showTenant();
+   if(behavior()==='rent' && suggestCycle())showRentals(true);
+   updateRequiredMarks(f);
+  };
+  date.onchange=()=>{if(behavior()==='deposit')showRentals();};
+  const refreshRentalPeriod=()=>{showRentals(true);updateRequiredMarks(f);};
+  periodMode.onchange=periodStart.onchange=periodEnd.onchange=refreshRentalPeriod;
+  period.oninput=period.onchange=()=>{
+   if(period.value!==lastRentalMonth && period.validity.valid)refreshRentalPeriod();
+  };
   description.oninput=()=>description.setCustomValidity(description.required && !description.value.trim()?'Saisissez une description.':'');
   let restoredRequest=savedDraft?.userId===user?.id?savedDraft.pending:null;
   const restoration=entryShortcut ?? (savedDraft?.userId===user?.id?savedDraft.values:null);
@@ -952,7 +985,8 @@ function entry(parent){
    catch(error){
     const target={INVALID_ACCOUNT:'accountId',INVALID_LOAN:'loanId',DUPLICATE_RENT:'amount',
      INVALID_REFERENCE:behavior()?tenant.name:'siteId',INVALID_FINANCE:'amount'}[error.code];
-    if(target)showFieldError(f.elements.namedItem(target),error.message);
+    if(target)showFieldError(f.elements.namedItem(target),error.code==='INVALID_REFERENCE' && behavior()==='rent'?
+     'Le bail doit correspondre au bien et à la période locative sélectionnés.' : error.message);
     throw error;
    }
    if(current!==version || !parent.isConnected)return;
@@ -1387,8 +1421,10 @@ function configureTreasury(parent){
      const owner=input(form,'ownerId','Titulaire',record?.ownerId ?? '','text',[
       ['','Choisir'],...records.filter(r=>r.kind==='owner' && (r.active || r.id===record?.ownerId)).map(r=>[r.id,r.label])]);
      const restrictions=data.accountRules?.[record?.id];
+     owner.disabled=Boolean(restrictions?.collectiveOwnerLocked);
      type.disabled=currency.disabled=Boolean(restrictions?.structureLocked);
-     if(type.disabled)node('p','Le type et la devise sont verrouillés dès qu’un solde initial, un mouvement ou un comptage existe.',form);
+     if(owner.disabled)node('p','Cette caisse est rattachée au titulaire collectif Commun.',form);
+     else if(type.disabled)node('p','Le type et la devise sont verrouillés dès qu’un solde initial, un mouvement ou un comptage existe.',form);
      const amount=numeric(form,'openingAmount','Solde initial (facultatif)',record?.opening?.cents/100 || (record?.opening?'0':''),true);
      amount.removeAttribute('min');
      const date=input(form,'openingDate','Date du solde initial',record?.opening?.date,'date',null,true);
@@ -1424,8 +1460,9 @@ function configureTreasury(parent){
    const list=records.filter(r=>r.kind===kind);
    const row=r=>[
     r.label,kind==='account'?[r.currency,r.opening?currencyMoney(r.opening.cents/100,r.currency)+' au '+frenchDate(r.opening.date):'Solde initial à renseigner'].join(' · ')
-     :kind==='meter'?[siteName(data.sites,r.siteId),data.categories.find(c=>c.id===r.categoryId)?.label].join(' · '):'',
-    r.active?'Actif':'Inactif',action(null,'✎',()=>edit(kind,r),{'aria-label':'Modifier '+r.label})
+     :kind==='meter'?[siteName(data.sites,r.siteId),data.categories.find(c=>c.id===r.categoryId)?.label].join(' · ')
+     :r.ownerType==='collective'?'Titulaire collectif':'',
+    r.active?'Actif':'Inactif',r.ownerType==='collective'?'':action(null,'✎',()=>edit(kind,r),{'aria-label':'Modifier '+r.label})
    ];
    if(kind==='account'){
     for(const group of ownerGroups(records,list)){

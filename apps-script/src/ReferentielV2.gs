@@ -361,13 +361,14 @@ var RecFinance=(function(){
    ensure(rent?input.direction==='in' && (custom?!input.period && validDate(input.periodStart) &&
     validDate(input.periodEnd) && input.periodStart<=input.periodEnd:month):!input.period && !custom,'INVALID_FINANCE');
    const from=custom?input.periodStart:month?input.period+'-01':null;
-   const to=custom?input.periodEnd:month?new Date(Date.UTC(Number(input.period.slice(0,4)),
-    Number(input.period.slice(5)),0)).toISOString().slice(0,10):null;
+   const monthEnd=month?new Date(from+'T00:00:00Z'):null;
+   if(monthEnd)monthEnd.setUTCMonth(monthEnd.getUTCMonth()+1,0);
+   const to=custom?input.periodEnd:monthEnd?.toISOString().slice(0,10) ?? null;
    const matches=units.filter(u=>u.siteId===siteId &&
     (modern?u.bienId===input.bienId && (!input.bailId || u.bailId===input.bailId):u.num===input.unit) && u.locataire && (!input.bailId || u.bailId===input.bailId) &&
-    (!u.arrivee || u.arrivee<=input.operationDate) &&
-    (rent && custom?(!u.arrivee || u.arrivee<=to) && (!u.depart || from<u.depart):
-     !u.depart || input.operationDate<u.depart || (!rent && input.direction==='out' && input.bailId===u.bailId)));
+    (rent?(!u.arrivee || u.arrivee<=to) && (!u.depart || from<u.depart):
+     (!u.arrivee || u.arrivee<=input.operationDate) &&
+     (!u.depart || input.operationDate<u.depart || input.direction==='out' && input.bailId===u.bailId)));
    ensure(matches.length===1,'INVALID_REFERENCE');
    const unit=matches[0];
    if(modern)result.bienId=unit.bienId;
