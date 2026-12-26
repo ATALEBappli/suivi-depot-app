@@ -80,6 +80,8 @@ form label,fieldset{min-width:0}
 .metric[data-value-tone="error"] strong{color:#952c20}
 .metric[data-value-tone="warning"] strong{color:#804301}
 .cash-cycle{padding:.75rem 0;border-top:1px solid #dfe8ef}
+.cash-choice{display:flex;align-items:flex-start;gap:.55rem;margin:.5rem 0}
+.cash-choice input{width:auto;flex:none;margin:.25rem 0 0}
 .owner-group li{margin:.4rem 0;overflow-wrap:anywhere}
 .operation-row p{margin:.2rem 0}
 progress{display:block;width:min(100%,20rem);margin:.5rem 0}

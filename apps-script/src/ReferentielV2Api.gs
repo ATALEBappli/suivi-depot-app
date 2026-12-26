@@ -272,7 +272,13 @@ function _recFinanceState_(create,context){
  }
  if(sheet && sheet.getLastRow()>0 && (sheet.getLastColumn()!==4 || JSON.stringify(sheet.getRange(1,1,1,4).getValues()[0])!==JSON.stringify(REC_FINANCE_HEADER)))throw Error('INVALID_FINANCE_SCHEMA');
  const rows=sheet?sheet.getDataRange().getValues().slice(1):[];
- let categories=[...RecFinance.defaults];const operations=new Map(), postings=[], cashEvents=[], activityById=new Map(RecFinance.activities.map(a=>[a.id,a])), rawRecords=new Map(),commonCashIds=new Set();
+ let categories=[...RecFinance.defaults], campaignRevision=0;
+ const operations=new Map(), postings=[], cashEvents=[], activityById=new Map(RecFinance.activities.map(a=>[a.id,a])), rawRecords=new Map(),commonCashIds=new Set();
+ const accountUse=new Set(),openingLocks=new Set();
+ const post=entry=>{
+  postings.push(entry);
+  for(const movement of entry.movements)accountUse.add(movement.accountId);
+ };
  rows.forEach((r,index)=>{const event=JSON.parse(r[1]);const meta={eventId:event.eventId ?? r[0],requestId:r[0],createdAt:r[2],actor:r[3],revision:index+1};if(event.kind==='catalog')categories=RecFinance.catalog(event.categories,[...activityById.values()],false);
   else if(event.kind==='category'){
    categories=[...categories.filter(c=>c.id!==event.category.id),event.category];
@@ -285,6 +291,20 @@ function _recFinanceState_(create,context){
    }
    for(const activity of event.activities ?? [])activityById.set(activity.id,activity);
    categories.push(...event.categories);
+  }else if(event.kind==='test-campaign'){
+   campaignRevision=meta.revision;
+   operations.clear();
+   postings.length=0;
+   cashEvents.length=0;
+   for(const {accountId,opening} of event.openings){
+    const account=rawRecords.get(accountId);
+    if(account?.kind!=='account')throw Error('INVALID_FINANCE_SCHEMA');
+    const next={...account};
+    if(opening)next.opening=opening;
+    else delete next.opening;
+    rawRecords.set(accountId,next);
+    openingLocks.delete(accountId);
+   }
   }else if(event.kind==='transaction'){
    const t=event.transaction;
    const category=categories.find(c=>c.id===t.category) ?? RecFinance.headmCategories.find(c=>c.id===t.category);
@@ -293,17 +313,19 @@ function _recFinanceState_(create,context){
    const operationId=event.operationId ?? r[0];
    const tx={...t,financialClass,requestId:r[0],operationId,createdAt:r[2],categoryLabel:t.categoryLabel || category?.label,activityLabel:t.activityLabel || activityById.get(t.activity)?.label};
    operations.set(operationId,{original:tx,effective:tx,history:[{kind:'transaction',...meta}]});
-   postings.push({operationId,date:tx.operationDate,movements:tx.movements ?? [],revision:meta.revision});
+   post({operationId,date:tx.operationDate,movements:tx.movements ?? [],revision:meta.revision});
   }else if(event.kind==='operation-change'){
    const operation=operations.get(event.operationId);
    if(!operation || operation.history.at(-1).eventId!==event.previousEventId)throw Error('INVALID_FINANCE_SCHEMA');
    operation.effective=event.after;
    operation.history.push({kind:event.change,...meta,reason:event.reason,before:event.before,after:event.after,
     movements:event.postings,closures:event.closures});
-   for(const posting of event.postings)postings.push({...posting,operationId:event.operationId,revision:meta.revision});
+   for(const posting of event.postings)post({...posting,operationId:event.operationId,revision:meta.revision});
   }else if(event.kind==='cash-event'){
    cashEvents.push({...event.data,...meta});
-   if(event.data.regulation)postings.push({date:event.data.date,revision:meta.revision,
+   accountUse.add(event.data.accountId);
+   if(event.data.action==='close')openingLocks.add(event.data.accountId);
+   if(event.data.regulation)post({date:event.data.date,revision:meta.revision,
     regularization:true,eventId:event.data.regulation.id,
     movements:[{accountId:event.data.accountId,cents:event.data.regulation.cents}]});
   }else throw Error('INVALID_FINANCE_SCHEMA');});
@@ -319,7 +341,7 @@ function _recFinanceState_(create,context){
   if(account.type==='cash')records.set(id,{...account,ownerId:collective.id});
  }
  return {sheet,rows,categories,activityList,transactions,records,rawRecords,collective,commonCashIds,
-  operations,postings,cashEvents,revision:rows.length};
+  operations,postings,cashEvents,accountUse,openingLocks,campaignRevision,revision:rows.length};
 }
 // Source de migration immuable : jamais la projection V2, même après activation.
 function _recReference_(context){return {ok:true,environment:'REC',units:_readLegacyConfigLogements_(context).map(u=>({num:String(u.num),type:u.type,locataire:u.locataire,loyer:u.loyer}))};}
@@ -343,7 +365,7 @@ function _recFinanceInput_(input){
 function _recFinanceChecked_(body,context){
  try{return _recFinance_(body,context);}
  catch(e){
-  const codes=['FORBIDDEN','INVALID_CATALOG','INVALID_FINANCE','INVALID_REFERENCE','INVALID_REQUEST','PREVIEW_CHANGED','STALE_REVISION','IDEMPOTENCY_CONFLICT','DUPLICATE_RENT','COMMIT_TOO_LARGE','INVALID_ACCOUNT','INVALID_LOAN','INVALID_FIELDS','INVALID_INPUT','INVALID_COUNT','COUNT_STALE','ACCOUNT_LOCKED','INVALID_CHANGE','OPERATION_CANCELLED'];
+  const codes=['FORBIDDEN','INVALID_CATALOG','INVALID_FINANCE','INVALID_REFERENCE','INVALID_REQUEST','PREVIEW_CHANGED','STALE_REVISION','IDEMPOTENCY_CONFLICT','DUPLICATE_RENT','COMMIT_TOO_LARGE','INVALID_ACCOUNT','INVALID_LOAN','INVALID_FIELDS','INVALID_INPUT','INVALID_COUNT','COUNT_STALE','COUNT_CONFIRMATION_REQUIRED','OPENING_REASON_REQUIRED','ACCOUNT_LOCKED','INVALID_CHANGE','OPERATION_CANCELLED','AMBIGUOUS_TEST_DATA'];
   return {ok:false,error:codes.includes(e.message)?e.message:'REC_REQUEST_FAILED'};
  }
 }
@@ -427,6 +449,13 @@ function _recFinance_(body,context){
   context=context ?? _sheetContext_();
   const state=_recFinanceState_(false,context);
   const scope=body.scope;
+  if(body.action==='finance.write' && body.command?.action==='start-test-campaign')return _recTestCampaignWrite_(body,state,context);
+  if(body.action==='finance.read' && scope==='test-campaign'){
+   _recV1Assert_(_recVerifiedActor_.role==='admin','FORBIDDEN');
+   const accounts=[...state.records.values()].filter(r=>r.kind==='account');
+   if(!body.campaign)return {ok:true,revision:state.revision,accounts};
+   return {ok:true,revision:state.revision,..._recTestCampaignPlan_(body.campaign,state,context)};
+  }
   if(body.action==='finance.write' && body.command)return _recV2FinanceCommand_(body,state,context);
   if(body.action==='finance.read' && scope==='cash-history'){
    _recV1Assert_(state.records.get(body.accountId)?.type==='cash','INVALID_ACCOUNT');
@@ -482,7 +511,9 @@ function _recFinance_(body,context){
      _recV1Assert_(state.categories.length+plan.categories.length<=500,'INVALID_CATALOG');
      RecFinance.catalog(plan.categories,[...state.activityList,...plan.activities],true,500);
     }
-    return _recFinanceAppend_(body,state,{kind:'treasury-settings',input,records:plan.records,categories:plan.categories,activities:plan.activities,previousRecords:body.record?.id?[state.rawRecords.get(body.record.id) ?? null]:[]},context);
+    return _recFinanceAppend_(body,state,{kind:'treasury-settings',input,records:plan.records,categories:plan.categories,activities:plan.activities,
+     previousRecords:body.record?.id?[state.rawRecords.get(body.record.id) ?? null]:[],
+     ...(body.record?.openingReason?{openingReason:_recV1Text_(body.record.openingReason,300)}:{})},context);
    }
    if(prior && (body.category || body.activity)){
     const event=JSON.parse(prior[1]);
@@ -600,14 +631,68 @@ function _recV1Finish_(body,state,ref,transaction,input,context){
 function _recFinanceAppend_(body,state,event,context){
  if(typeof body.requestId!=='string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/.test(body.requestId))throw Error('INVALID_REQUEST');
  const serialized=JSON.stringify(event);if(serialized.length>40000)throw Error('COMMIT_TOO_LARGE');
- const existing=state.rows.find(r=>r[0]===body.requestId);
- if(existing){if(existing[3]!==_recVerifiedActor_.email || existing[1]!==serialized)throw Error('IDEMPOTENCY_CONFLICT');return {ok:true,revision:state.revision,replayed:true,testOnly:true};}
+ const existingIndex=state.rows.findIndex(r=>r[0]===body.requestId);
+ if(existingIndex>=0){
+  const existing=state.rows[existingIndex];
+  if(existingIndex+1<state.campaignRevision || existing[3]!==_recVerifiedActor_.email || existing[1]!==serialized)throw Error('IDEMPOTENCY_CONFLICT');
+  return {ok:true,revision:state.revision,replayed:true,testOnly:true};
+ }
  if(body.expectedRevision!==state.revision)throw Error('STALE_REVISION');
  const sheet=state.sheet?.getLastRow()?state.sheet:_recFinanceState_(true,context).sheet;
  context.checkTarget();
  sheet.appendRow([body.requestId,serialized,new Date().toISOString(),_recVerifiedActor_.email]);
  SpreadsheetApp.flush();
  return {ok:true,revision:state.revision+1,replayed:false,testOnly:true};
+}
+function _recTestCampaignPlan_(input,state,context){
+ _object_(input,['date','backupHash','openings']);
+ const date=_recV1Date_(input.date);
+ _recV1Assert_(date<=_v2Today_() && typeof input.backupHash==='string' && /^[a-f0-9]{64}$/.test(input.backupHash) &&
+  Array.isArray(input.openings) && input.openings.length>0 && input.openings.length<=100,'INVALID_REQUEST');
+ const selected=new Set();
+ const openings=input.openings.map(row=>{
+  _object_(row,['accountId','amount','previousIsTest']);
+  const prior=state.records.get(row.accountId);
+  _recV1Assert_(prior?.kind==='account' && !selected.has(prior.id),'INVALID_ACCOUNT');
+  _recV1Assert_(!prior.opening || row.previousIsTest===true,'AMBIGUOUS_TEST_DATA');
+  selected.add(prior.id);
+  const amount=row.amount;
+  return {accountId:prior.id,opening:amount===null?null:{date,cents:_recV1Money_(amount,prior.type==='cash'?0:-10000000000)}};
+ });
+ const operations=[...state.operations.values()];
+ _recV1Assert_(operations.every(o=>o.original.testOnly===true && o.original.environment==='REC'),'AMBIGUOUS_TEST_DATA');
+ _recV1Assert_(_v2Enabled_(),'FORBIDDEN');
+ const referenceRevision=_v2Load_(context).revision;
+ const counts={transactions:operations.length,corrections:operations.reduce((n,o)=>n+o.history.length-1,0),
+  comptages:state.cashEvents.filter(e=>e.action!=='close').length,clotures:state.cashEvents.filter(e=>e.action==='close').length,
+  regularisations:state.cashEvents.filter(e=>e.regulation).length,mouvements:state.postings.reduce((n,p)=>n+p.movements.length,0)};
+ const changes=new Map(openings.map(row=>[row.accountId,row.opening]));
+ const balances=new Map(_recV1Balances_(state).map(row=>[row.accountId,row]));
+ const accounts=[...state.records.values()].filter(a=>a.kind==='account').map(a=>({
+  id:a.id,label:a.label,currency:a.currency,before:balances.get(a.id),
+  after:changes.has(a.id)?changes.get(a.id):a.opening ?? null,openingPreserved:!changes.has(a.id) && !!a.opening
+ }));
+ // Lie l'approbation au journal entier, au référentiel et aux ouvertures exactes.
+ const fingerprint=_recHex_(JSON.stringify({input,referenceRevision,rows:state.rows}));
+ return {referenceRevision,nextRevision:state.revision+1,counts,accounts,openings,fingerprint};
+}
+function _recTestCampaignWrite_(body,state,context){
+ _recV1Assert_(_recVerifiedActor_.role==='admin','FORBIDDEN');
+ const command=body.command;
+ _object_(command,['action','plan','fingerprint','confirmed']);
+ _recV1Assert_(command.confirmed===true && !body.transaction,'INVALID_REQUEST');
+ const input=_recFinanceInput_(command);
+ const prior=state.rows.find(row=>row[0]===body.requestId);
+ if(prior){
+  const event=JSON.parse(prior[1]);
+  _recV1Assert_(event.kind==='test-campaign' && event.input===input,'IDEMPOTENCY_CONFLICT');
+  return _recFinanceAppend_(body,state,event,context);
+ }
+ _recV1Assert_(state.revision===body.expectedRevision,'STALE_REVISION');
+ const plan=_recTestCampaignPlan_(command.plan,state,context);
+ _recV1Assert_(command.fingerprint===plan.fingerprint,'PREVIEW_CHANGED');
+ return _recFinanceAppend_(body,state,{kind:'test-campaign',eventId:Utilities.getUuid(),input,
+  openings:plan.openings,referenceRevision:plan.referenceRevision,backupHash:command.plan.backupHash},context);
 }
 
 // Projection du journal REC : un événement métier porte l'ensemble de ses mouvements.
@@ -692,10 +777,10 @@ function _recV1Record_(input,state,sites){
   const owner=state.records.get(ownerId);
   _recV1Assert_(['DZD','EUR'].includes(currency) && ['bank','cash'].includes(type) &&
    owner?.kind==='owner' && (owner.active || prior?.ownerId===ownerId));
-  const used=state.postings.some(p=>p.movements.some(m=>m.accountId===id));
-  const closure=state.cashEvents.some(e=>e.accountId===id && e.action==='close');
+  const used=state.accountUse.has(id);
+  const closure=state.openingLocks.has(id);
   _recV1Assert_(!prior || prior.currency===currency && prior.type===type ||
-   !used && !prior.opening && !state.cashEvents.some(e=>e.accountId===id),'ACCOUNT_LOCKED');
+   !used && !prior.opening,'ACCOUNT_LOCKED');
   Object.assign(record,{currency,type,ownerId});
   const commonCash=prior?.type==='cash' && state.commonCashIds.has(id);
   const namedCommonCash=_recCommonCash_(record);
@@ -712,6 +797,10 @@ function _recV1Record_(input,state,sites){
   const openingChanged=JSON.stringify(prior?.opening ?? null)!==JSON.stringify(record.opening ?? null);
   _recV1Assert_(!closure || !openingChanged,'ACCOUNT_LOCKED');
   _recV1Assert_(!prior || !openingChanged || input.confirmOpening===true,'INVALID_REQUEST');
+  if(prior?.type==='cash' && prior.opening && openingChanged){
+   _recV1Assert_(record.opening && typeof input.openingReason==='string' && input.openingReason.trim(),'OPENING_REASON_REQUIRED');
+   _recV1Text_(input.openingReason,300);
+  }
  }else if(kind==='meter'){
   const {siteId,categoryId}=input;
   _recV1Assert_(sites.some(s=>s.id===siteId && (s.actif || prior?.siteId===siteId)) &&
@@ -929,14 +1018,11 @@ function _recV2LoanTotals_(loans){
  return totals;
 }
 function _recV2AccountRules_(state){
- const used=new Set(state.postings.flatMap(p=>p.movements.map(m=>m.accountId)));
- const counted=new Set(state.cashEvents.map(e=>e.accountId));
- const closed=new Set(state.cashEvents.filter(e=>e.action==='close').map(e=>e.accountId));
  return Object.fromEntries([...state.records.values()].filter(r=>r.kind==='account').map(r=>{
   const collectiveOwnerLocked=r.type==='cash' && state.commonCashIds.has(r.id);
   return [r.id,{collectiveOwnerLocked,
-   structureLocked:collectiveOwnerLocked || used.has(r.id) || counted.has(r.id) || !!r.opening,
-   openingLocked:closed.has(r.id)}];
+   structureLocked:collectiveOwnerLocked || state.accountUse.has(r.id) || !!r.opening,
+   openingLocked:state.openingLocks.has(r.id)}];
  }));
 }
 function _recV2ClosingMap_(state){
@@ -950,7 +1036,8 @@ function _recV2Cash_(state){
   const closure=closings.get(account.id);
   const opening=account.opening?.date<=today?account.opening:null;
   return [account.id,{accountId:account.id,currency:account.currency,start:closure?.closingBase ?? opening?.cents ?? 0,
-   openingComplete:!!closure || !!opening,in:0,out:0,regularizations:0,frontier:closure?.frontier ?? 0,closure}];
+   openingComplete:!!closure || !!opening,canInitialize:!closure && !account.opening,in:0,out:0,regularizations:0,
+   frontier:closure?.frontier ?? 0,closure}];
  }));
  for(const event of state.cashEvents){
   if(event.action==='validate')counts.set(event.accountId,event);
@@ -969,50 +1056,75 @@ function _recV2Cash_(state){
   }
  }
  return [...cash.values()].map(cycle=>{
-  const count=counts.get(cycle.accountId), draft=drafts.get(cycle.accountId);
+  const count=counts.get(cycle.accountId), recordedDraft=drafts.get(cycle.accountId);
+  const draft=recordedDraft?.revision>Math.max(count?.revision ?? 0,cycle.frontier)?recordedDraft:undefined;
   const theoretical=cycle.start+cycle.in-cycle.out+cycle.regularizations;
   return {...cycle,theoretical,count,stale:!!count && (cycle.lastMovement ?? 0)>count.revision ||
    !!count && theoretical!==count.theoretical+(count.decision==='adjust'?count.difference:0),
-   draft:draft?.revision>(count?.revision ?? 0)?draft:undefined};
+   draft,draftStale:!!draft && (draft.confirmed!==true || (cycle.lastMovement ?? 0)>draft.revision || theoretical!==draft.theoretical)};
  });
 }
 function _recV2FinanceCommand_(body,state,context){
  const c=body.command;
- _recV1Assert_(c && ['draft','validate','close','information','correct','reclassify','cancel'].includes(c.action),'INVALID_REQUEST');
+ _recV1Assert_(c && ['initialize','draft','validate','close','information','correct','reclassify','cancel'].includes(c.action),'INVALID_REQUEST');
  const managerAction=['draft','information'].includes(c.action);
  _recV1Assert_(_recVerifiedActor_.role==='admin' || managerAction && _recVerifiedActor_.role==='manager','FORBIDDEN');
  _recV1Assert_(!body.transaction,'INVALID_REQUEST');
  const input=_recFinanceInput_(c), prior=state.rows.find(r=>r[0]===body.requestId);
  if(prior){
   const event=JSON.parse(prior[1]);
-  _recV1Assert_(['operation-change','cash-event'].includes(event.kind) && event.input===input,'IDEMPOTENCY_CONFLICT');
+  const kinds=c.action==='initialize'?['treasury-settings']:['operation-change','cash-event'];
+  _recV1Assert_(kinds.includes(event.kind) && event.input===input,'IDEMPOTENCY_CONFLICT');
   return _recFinanceAppend_(body,state,event,context);
  }
  _recV1Assert_(body.expectedRevision===state.revision,'STALE_REVISION');
  const eventId=Utilities.getUuid(), meta={eventId,input,expectedRevision:state.revision};
+ if(c.action==='initialize'){
+  _object_(c,['action','accountId','amount','date','confirmed']);
+  const account=state.records.get(c.accountId);
+  _recV1Assert_(account?.type==='cash' && account.active && !account.opening &&
+   !state.cashEvents.some(e=>e.accountId===c.accountId && e.action==='close'),'ACCOUNT_LOCKED');
+  const date=_recV1Date_(c.date);
+  _recV1Assert_(c.confirmed===true && date<=_v2Today_(),'INVALID_REQUEST');
+  _recV1Money_(c.amount,0);
+  const record=_recV1Record_({...account,opening:{date,amount:c.amount},confirmOpening:true},state,[]);
+  return _recFinanceAppend_(body,state,{...meta,kind:'treasury-settings',records:[record],categories:[],activities:[],
+   previousRecords:[state.rawRecords.get(account.id)]},context);
+ }
  const event=['draft','validate','close'].includes(c.action)
   ?{kind:'cash-event',data:_recV2CashCommand_(state,c,eventId)}
   :{kind:'operation-change',..._recV2Change_(state,c)};
  return _recFinanceAppend_(body,state,{...event,...meta},context);
 }
 function _recV2CashCommand_(state,c,eventId){
- _object_(c,['action','accountId','amount','comment','decision','theoretical','countId']);
+ _object_(c,['action','accountId','amount','comment','decision','theoretical','countId','confirmed']);
  const cycle=_recV2Cash_(state).find(x=>x.accountId===c.accountId);
  _recV1Assert_(cycle && state.records.get(c.accountId)?.active && cycle.openingComplete,'INVALID_COUNT');
  const date=_v2Today_(), base={action:c.action,accountId:c.accountId,currency:cycle.currency,date};
  if(c.action==='close'){
+  _recV1Assert_(c.confirmed===true,'COUNT_CONFIRMATION_REQUIRED');
   const count=cycle.count;
-  _recV1Assert_(count && count.eventId===c.countId && !cycle.stale && count.revision>cycle.frontier,'COUNT_STALE');
+  _recV1Assert_(count && count.eventId===c.countId && !cycle.stale && !cycle.draft && count.revision>cycle.frontier,'COUNT_STALE');
   return {...base,previousClosureId:cycle.closure?.eventId ?? null,countId:count.eventId,
    frontier:state.revision,start:cycle.start,in:cycle.in,out:cycle.out,
    regularizations:cycle.regularizations,theoretical:cycle.theoretical,
    countTheoretical:count.theoretical,real:count.real,difference:count.difference,comment:count.comment,
    decision:count.decision,closingBase:count.decision==='adjust'?count.real:cycle.theoretical};
  }
- const real=_recV1Money_(c.amount,0), difference=real-cycle.theoretical;
- const comment=c.comment?.trim()?_recV1Text_(c.comment,300):'';
- const data={...base,real,theoretical:cycle.theoretical,difference,comment};
- if(c.action==='draft')return data;
+ const priorCount=cycle.draft ?? cycle.count;
+ const review=c.action==='validate' && c.countId!==undefined;
+ if(review)_recV1Assert_(cycle.draft?.eventId===c.countId && !cycle.draftStale && c.amount===undefined,'COUNT_STALE');
+ else _recV1Assert_(c.confirmed===true,'COUNT_CONFIRMATION_REQUIRED');
+ const real=review?cycle.draft.real:_recV1Money_(c.amount,0), difference=real-cycle.theoretical;
+ const comment=typeof c.comment==='string' && c.comment.trim()?_recV1Text_(c.comment,300):'';
+ const data={...base,real,theoretical:cycle.theoretical,difference,comment,
+  previousReal:review?cycle.draft.previousReal ?? null:priorCount?.real ?? null,
+  ...(review?{countId:c.countId,countedAt:cycle.draft.createdAt,countedBy:cycle.draft.actor}:{})};
+ if(c.action==='draft'){
+  _recV1Assert_(!c.decision && !c.comment,'INVALID_COUNT');
+  return difference===0?{...data,action:'validate',decision:'balanced',confirmed:true}:{...data,confirmed:true};
+ }
+ _recV1Assert_(review,'INVALID_COUNT');
  _recV1Assert_(Number.isSafeInteger(c.theoretical) && c.theoretical===cycle.theoretical,'COUNT_STALE');
  _recV1Assert_(difference===0?!c.decision || c.decision==='balanced':
   comment && ['adjust','count-only'].includes(c.decision),'INVALID_COUNT');
