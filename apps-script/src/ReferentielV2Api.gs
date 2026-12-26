@@ -272,14 +272,17 @@ function _recFinanceState_(create,context){
  }
  if(sheet && sheet.getLastRow()>0 && (sheet.getLastColumn()!==4 || JSON.stringify(sheet.getRange(1,1,1,4).getValues()[0])!==JSON.stringify(REC_FINANCE_HEADER)))throw Error('INVALID_FINANCE_SCHEMA');
  const rows=sheet?sheet.getDataRange().getValues().slice(1):[];
- let categories=[...RecFinance.defaults];const operations=new Map(), postings=[], cashEvents=[], activityById=new Map(RecFinance.activities.map(a=>[a.id,a])), records=new Map();
+ let categories=[...RecFinance.defaults];const operations=new Map(), postings=[], cashEvents=[], activityById=new Map(RecFinance.activities.map(a=>[a.id,a])), rawRecords=new Map(),commonCashIds=new Set();
  rows.forEach((r,index)=>{const event=JSON.parse(r[1]);const meta={eventId:event.eventId ?? r[0],requestId:r[0],createdAt:r[2],actor:r[3],revision:index+1};if(event.kind==='catalog')categories=RecFinance.catalog(event.categories,[...activityById.values()],false);
   else if(event.kind==='category'){
    categories=[...categories.filter(c=>c.id!==event.category.id),event.category];
   }else if(event.kind==='activity'){
    activityById.set(event.activity.id,event.activity);
   }else if(event.kind==='treasury-settings'){
-   for(const record of event.records)records.set(record.id,record);
+   for(const record of event.records){
+    rawRecords.set(record.id,record);
+    if(_recCommonCash_(record))commonCashIds.add(record.id);
+   }
    for(const activity of event.activities ?? [])activityById.set(activity.id,activity);
    categories.push(...event.categories);
   }else if(event.kind==='transaction'){
@@ -307,7 +310,16 @@ function _recFinanceState_(create,context){
  const activityList=[...activityById.values()];
  const transactions=[...operations.values()].map(o=>o.effective).filter(Boolean);
  categories=_recCompleteCatalog_(categories,activityList,false,Infinity);
- return {sheet,rows,categories,activityList,transactions,records,operations,postings,cashEvents,revision:rows.length};
+ // Corrige le rattachement dans la projection et conserve les états bruts du journal.
+ const collective=_recCollectiveOwner_(rawRecords);
+ const records=new Map(rawRecords);
+ records.set(collective.id,collective);
+ for(const id of commonCashIds){
+  const account=records.get(id);
+  if(account.type==='cash')records.set(id,{...account,ownerId:collective.id});
+ }
+ return {sheet,rows,categories,activityList,transactions,records,rawRecords,collective,commonCashIds,
+  operations,postings,cashEvents,revision:rows.length};
 }
 // Source de migration immuable : jamais la projection V2, même après activation.
 function _recReference_(context){return {ok:true,environment:'REC',units:_readLegacyConfigLogements_(context).map(u=>({num:String(u.num),type:u.type,locataire:u.locataire,loyer:u.loyer}))};}
@@ -464,12 +476,13 @@ function _recFinance_(body,context){
      return _recFinanceAppend_(body,state,event,context);
     }
     const plan=body.record?{records:[_recV1Record_(body.record,state,sites)],categories:[],activities:[]}:_recV1SeedPlan_(state,sites);
+    if(body.record?.ownerId===state.collective.id && !state.rawRecords.has(state.collective.id))plan.records.unshift(state.collective);
     if(!plan.records.length && !plan.categories.length && !plan.activities.length)return {ok:true,revision:state.revision,replayed:true,testOnly:true};
     if(plan.categories.length){
      _recV1Assert_(state.categories.length+plan.categories.length<=500,'INVALID_CATALOG');
      RecFinance.catalog(plan.categories,[...state.activityList,...plan.activities],true,500);
     }
-    return _recFinanceAppend_(body,state,{kind:'treasury-settings',input,records:plan.records,categories:plan.categories,activities:plan.activities,previousRecords:body.record?.id?[state.records.get(body.record.id) ?? null]:[]},context);
+    return _recFinanceAppend_(body,state,{kind:'treasury-settings',input,records:plan.records,categories:plan.categories,activities:plan.activities,previousRecords:body.record?.id?[state.rawRecords.get(body.record.id) ?? null]:[]},context);
    }
    if(prior && (body.category || body.activity)){
     const event=JSON.parse(prior[1]);
@@ -634,6 +647,22 @@ const REC_V1_SEEDS=(()=>{
  }));
  return {records:[...owners,...accounts],categories:cats};
 })();
+const _recRecordLabelKey_=label=>label.trim().replace(/ +/g,' ').toLocaleLowerCase('fr');
+function _recCollectiveOwner_(records){
+ const owners=[...records.values()].filter(r=>r.kind==='owner');
+ const existing=owners.find(r=>r.ownerType==='collective') ?? owners.find(r=>_recRecordLabelKey_(r.label)==='commun');
+ let id=existing?.id ?? 'shared';
+ if(!existing && records.has(id)){
+  id='commun-collectif';
+  for(let n=2;records.has(id);n++)id='commun-collectif-'+n;
+ }
+ return {id,label:'Commun',kind:'owner',ownerType:'collective',active:true};
+}
+function _recCommonCash_(record){
+ return record.kind==='account' && record.type==='cash' && REC_V1_SEEDS.records.some(seed=>
+  seed.type==='cash' && record.currency===seed.currency &&
+  (record.id===seed.id || _recRecordLabelKey_(record.label)===_recRecordLabelKey_(seed.label)));
+}
 function _recV1Assert_(condition,code='INVALID_FINANCE'){if(!condition)throw Error(code);}
 function _recV1Text_(value,max=120){
  _recV1Assert_(typeof value==='string' && value.trim() && value.length<=max && !/[\x00-\x1f]/.test(value));
@@ -657,6 +686,7 @@ function _recV1Record_(input,state,sites){
  const record={id,kind,active,label:_recV1Text_(input.label,80)};
  const prior=state.records.get(id);
  _recV1Assert_(!prior || prior.kind===kind);
+ _recV1Assert_(id!==state.collective.id && (kind!=='owner' || _recRecordLabelKey_(record.label)!=='commun'),'INVALID_REQUEST');
  if(kind==='account'){
   const {currency,type,ownerId}=input;
   const owner=state.records.get(ownerId);
@@ -667,6 +697,14 @@ function _recV1Record_(input,state,sites){
   _recV1Assert_(!prior || prior.currency===currency && prior.type===type ||
    !used && !prior.opening && !state.cashEvents.some(e=>e.accountId===id),'ACCOUNT_LOCKED');
   Object.assign(record,{currency,type,ownerId});
+  const commonCash=prior?.type==='cash' && state.commonCashIds.has(id);
+  const namedCommonCash=_recCommonCash_(record);
+  _recV1Assert_(!commonCash || type===prior.type && currency===prior.currency,'ACCOUNT_LOCKED');
+  _recV1Assert_(!(commonCash || namedCommonCash) || ownerId===state.collective.id,'ACCOUNT_LOCKED');
+  if(!commonCash && namedCommonCash)_recV1Assert_(![...state.commonCashIds].some(otherId=>{
+   const other=state.records.get(otherId);
+   return other.type==='cash' && other.currency===currency;
+  }));
   if(input.opening!==null && input.opening!==undefined){
    record.opening={date:_recV1Date_(input.opening.date),cents:_recV1Money_(input.opening.amount,-10000000000)};
    _recV1Assert_(!state.postings.some(p=>p.date<record.opening.date && p.movements.some(m=>m.accountId===id)),'INVALID_ACCOUNT');
@@ -681,18 +719,22 @@ function _recV1Record_(input,state,sites){
    (!prior || prior.siteId===siteId && prior.categoryId===categoryId));
   Object.assign(record,{siteId,categoryId});
  }else _recV1Assert_(['owner','contractor'].includes(kind));
- const key=value=>value.trim().toLocaleLowerCase('fr');
  _recV1Assert_(![...state.records.values()].some(other=>other.id!==id && other.kind===kind &&
   other.ownerId===record.ownerId && other.siteId===record.siteId && other.categoryId===record.categoryId &&
-  other.currency===record.currency && key(other.label)===key(record.label)));
+  other.currency===record.currency && _recRecordLabelKey_(other.label)===_recRecordLabelKey_(record.label)));
  return record;
 }
 function _recV1SeedPlan_(state,sites){
  const configured=[...state.records.values()];
- const sameLabel=(a,b)=>a.label.toLocaleLowerCase('fr')===b.label.toLocaleLowerCase('fr');
+ const sameLabel=(a,b)=>_recRecordLabelKey_(a.label)===_recRecordLabelKey_(b.label);
  const owners=new Map(),records=[];
  for(const seed of REC_V1_SEEDS.records){
   if(seed.kind==='owner'){
+   if(seed.id==='shared'){
+    owners.set(seed.id,state.collective.id);
+    if(!state.rawRecords.has(state.collective.id))records.push(state.collective);
+    continue;
+   }
    const existing=state.records.get(seed.id) || configured.find(r=>r.kind==='owner' && sameLabel(r,seed));
    if(!existing)records.push(seed);
    if(!existing || existing.kind==='owner')owners.set(seed.id,existing?.id ?? seed.id);
@@ -700,7 +742,8 @@ function _recV1SeedPlan_(state,sites){
   }
   const ownerId=owners.get(seed.ownerId);
   if(!ownerId || state.records.has(seed.id) || configured.some(r=>r.kind==='account' && r.ownerId===ownerId &&
-    r.currency===seed.currency && sameLabel(r,seed)))continue;
+    r.currency===seed.currency && (sameLabel(r,seed) ||
+     seed.type==='cash' && r.type==='cash' && state.commonCashIds.has(r.id))))continue;
   records.push({...seed,ownerId});
  }
  const maison=sites.find(s=>s.nom.toLowerCase()==='maison' || s.id==='maison');
@@ -889,9 +932,12 @@ function _recV2AccountRules_(state){
  const used=new Set(state.postings.flatMap(p=>p.movements.map(m=>m.accountId)));
  const counted=new Set(state.cashEvents.map(e=>e.accountId));
  const closed=new Set(state.cashEvents.filter(e=>e.action==='close').map(e=>e.accountId));
- return Object.fromEntries([...state.records.values()].filter(r=>r.kind==='account').map(r=>[r.id,{
-  structureLocked:used.has(r.id) || counted.has(r.id) || !!r.opening,openingLocked:closed.has(r.id)
- }]));
+ return Object.fromEntries([...state.records.values()].filter(r=>r.kind==='account').map(r=>{
+  const collectiveOwnerLocked=r.type==='cash' && state.commonCashIds.has(r.id);
+  return [r.id,{collectiveOwnerLocked,
+   structureLocked:collectiveOwnerLocked || used.has(r.id) || counted.has(r.id) || !!r.opening,
+   openingLocked:closed.has(r.id)}];
+ }));
 }
 function _recV2ClosingMap_(state){
  const latest=new Map();
@@ -1031,12 +1077,13 @@ function _recV2Change_(state,c){
    !['misc','work','maintenance'].includes(rule) && !['travaux','entretien','maintenance','divers'].includes(before.category),'INVALID_CHANGE');
   _recV1Assert_(amount!==before.amount || operationDate!==before.operationDate || description!==before.description ||
    JSON.stringify(movements)!==JSON.stringify(before.movements ?? []),'INVALID_CHANGE');
-  _recV1Assert_(!before.bailId || operationDate===before.operationDate ||
-   (!before.leaseStart || before.leaseStart<=operationDate) &&
-   (!before.leaseEnd || operationDate<before.leaseEnd || before.financialClass==='deposit' && before.direction==='out'),
-   'INVALID_REFERENCE');
-  // Un bail ancien sans bornes doit être vérifié contre le référentiel.
-  _recV1Assert_(!before.bailId || operationDate===before.operationDate || Object.hasOwn(before,'leaseStart'),'INVALID_REFERENCE');
+  // Pour un loyer, le bail reste lié à la période enregistrée.
+  if(before.bailId && !before.periodStart && !before.period && operationDate!==before.operationDate){
+   _recV1Assert_(Object.hasOwn(before,'leaseStart') &&
+    (!before.leaseStart || before.leaseStart<=operationDate) &&
+    (!before.leaseEnd || operationDate<before.leaseEnd || before.financialClass==='deposit' && before.direction==='out'),
+    'INVALID_REFERENCE');
+  }
   const payment=account && account.id!==before.movements?.[0]?.accountId?account.type:before.payment;
   after={...before,operationDate,amount,cents,description,...(payment && !before.type?{payment}:{}),...(before.movements?{movements}:{}),
    ...(exchange?{destinationAmount:target/100,rate:target/cents}:{})};
