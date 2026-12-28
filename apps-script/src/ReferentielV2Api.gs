@@ -274,10 +274,13 @@ function _recFinanceState_(create,context){
  const rows=sheet?sheet.getDataRange().getValues().slice(1):[];
  let categories=[...RecFinance.defaults], campaignRevision=0;
  const operations=new Map(), postings=[], cashEvents=[], activityById=new Map(RecFinance.activities.map(a=>[a.id,a])), rawRecords=new Map(),commonCashIds=new Set();
- const accountUse=new Set(),openingLocks=new Set();
+ const accountUse=new Set(),openingLocks=new Set(),excludedTestAccounts=new Set();
  const post=entry=>{
   postings.push(entry);
-  for(const movement of entry.movements)accountUse.add(movement.accountId);
+  for(const movement of entry.movements){
+   accountUse.add(movement.accountId);
+   excludedTestAccounts.delete(movement.accountId);
+  }
  };
  rows.forEach((r,index)=>{const event=JSON.parse(r[1]);const meta={eventId:event.eventId ?? r[0],requestId:r[0],createdAt:r[2],actor:r[3],revision:index+1};if(event.kind==='catalog')categories=RecFinance.catalog(event.categories,[...activityById.values()],false);
   else if(event.kind==='category'){
@@ -286,8 +289,10 @@ function _recFinanceState_(create,context){
    activityById.set(event.activity.id,event.activity);
   }else if(event.kind==='treasury-settings'){
    for(const record of event.records){
+    const prior=rawRecords.get(record.id);
     rawRecords.set(record.id,record);
     if(_recCommonCash_(record))commonCashIds.add(record.id);
+    if(record.kind==='account' && (record.opening || record.active && prior?.active===false))excludedTestAccounts.delete(record.id);
    }
    for(const activity of event.activities ?? [])activityById.set(activity.id,activity);
    categories.push(...event.categories);
@@ -296,12 +301,17 @@ function _recFinanceState_(create,context){
    operations.clear();
    postings.length=0;
    cashEvents.length=0;
-   for(const {accountId,opening} of event.openings){
+   const approvedRemovals=new Set((JSON.parse(event.input ?? '{}').plan?.openings ?? [])
+    .filter(row=>row.amount===null && row.previousIsTest===true).map(row=>row.accountId));
+   for(const {accountId,opening,deactivate} of event.openings){
     const account=rawRecords.get(accountId);
     if(account?.kind!=='account')throw Error('INVALID_FINANCE_SCHEMA');
     const next={...account};
     if(opening)next.opening=opening;
     else delete next.opening;
+    excludedTestAccounts.delete(accountId);
+    if(!opening && approvedRemovals.has(accountId))excludedTestAccounts.add(accountId);
+    if(deactivate===true)next.active=false;
     rawRecords.set(accountId,next);
     openingLocks.delete(accountId);
    }
@@ -341,7 +351,7 @@ function _recFinanceState_(create,context){
   if(account.type==='cash')records.set(id,{...account,ownerId:collective.id});
  }
  return {sheet,rows,categories,activityList,transactions,records,rawRecords,collective,commonCashIds,
-  operations,postings,cashEvents,accountUse,openingLocks,campaignRevision,revision:rows.length};
+  operations,postings,cashEvents,accountUse,openingLocks,excludedTestAccounts,campaignRevision,revision:rows.length};
 }
 // Source de migration immuable : jamais la projection V2, même après activation.
 function _recReference_(context){return {ok:true,environment:'REC',units:_readLegacyConfigLogements_(context).map(u=>({num:String(u.num),type:u.type,locataire:u.locataire,loyer:u.loyer}))};}
@@ -651,13 +661,15 @@ function _recTestCampaignPlan_(input,state,context){
   Array.isArray(input.openings) && input.openings.length>0 && input.openings.length<=100,'INVALID_REQUEST');
  const selected=new Set();
  const openings=input.openings.map(row=>{
-  _object_(row,['accountId','amount','previousIsTest']);
+  _object_(row,['accountId','amount','previousIsTest','deactivate']);
   const prior=state.records.get(row.accountId);
   _recV1Assert_(prior?.kind==='account' && !selected.has(prior.id),'INVALID_ACCOUNT');
   _recV1Assert_(!prior.opening || row.previousIsTest===true,'AMBIGUOUS_TEST_DATA');
+  _recV1Assert_(row.deactivate===undefined || row.deactivate===true && row.amount===null && row.previousIsTest===true,'INVALID_REQUEST');
   selected.add(prior.id);
   const amount=row.amount;
-  return {accountId:prior.id,opening:amount===null?null:{date,cents:_recV1Money_(amount,prior.type==='cash'?0:-10000000000)}};
+  return {accountId:prior.id,opening:amount===null?null:{date,cents:_recV1Money_(amount,prior.type==='cash'?0:-10000000000)},
+   ...(row.deactivate?{deactivate:true}:{})};
  });
  const operations=[...state.operations.values()];
  _recV1Assert_(operations.every(o=>o.original.testOnly===true && o.original.environment==='REC'),'AMBIGUOUS_TEST_DATA');
@@ -666,11 +678,12 @@ function _recTestCampaignPlan_(input,state,context){
  const counts={transactions:operations.length,corrections:operations.reduce((n,o)=>n+o.history.length-1,0),
   comptages:state.cashEvents.filter(e=>e.action!=='close').length,clotures:state.cashEvents.filter(e=>e.action==='close').length,
   regularisations:state.cashEvents.filter(e=>e.regulation).length,mouvements:state.postings.reduce((n,p)=>n+p.movements.length,0)};
- const changes=new Map(openings.map(row=>[row.accountId,row.opening]));
+ const changes=new Map(openings.map(row=>[row.accountId,row]));
  const balances=new Map(_recV1Balances_(state).map(row=>[row.accountId,row]));
  const accounts=[...state.records.values()].filter(a=>a.kind==='account').map(a=>({
   id:a.id,label:a.label,currency:a.currency,before:balances.get(a.id),
-  after:changes.has(a.id)?changes.get(a.id):a.opening ?? null,openingPreserved:!changes.has(a.id) && !!a.opening
+  after:changes.has(a.id)?changes.get(a.id).opening:a.opening ?? null,openingPreserved:!changes.has(a.id) && !!a.opening,
+  ...(changes.get(a.id)?.deactivate?{deactivate:true}:{})
  }));
  // Lie l'approbation au journal entier, au référentiel et aux ouvertures exactes.
  const fingerprint=_recHex_(JSON.stringify({input,referenceRevision,rows:state.rows}));
@@ -977,6 +990,11 @@ function _recV1Balances_(state,today=_v2Today_()){
  }
  for(const posting of state.postings)if(posting.date<=today){
   for(const movement of posting.movements)balances.get(movement.accountId).cents+=movement.cents;
+ }
+ for(const balance of balances.values()){
+  const account=state.records.get(balance.accountId);
+  if(!account.active && balance.cents===0 &&
+   (balance.hasOpening || !account.opening && state.excludedTestAccounts.has(account.id)))balance.excludedFromTotals=true;
  }
  return [...balances.values()];
 }

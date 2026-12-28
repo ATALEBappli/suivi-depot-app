@@ -267,7 +267,7 @@ function metric(parent,label,text,tone='',size=''){
 function accountBalances(parent,data,accounts){
  const balances=new Map((data.balances ?? []).map(b=>[b.accountId,b]));
  for(const currency of ['DZD','EUR']){
-  const rows=accounts.filter(a=>a.currency===currency);
+  const rows=accounts.filter(a=>a.currency===currency && !balances.get(a.id)?.excludedFromTotals);
   if(!rows.length)continue;
   const sum=rows.reduce((total,a)=>total+(balances.get(a.id)?.cents ?? 0),0);
   const complete=rows.every(a=>balances.get(a.id)?.hasOpening);
@@ -283,7 +283,7 @@ function bankGroups(parent,data,accounts){
   const list=node('ul',null,detail);
   for(const a of group.list){
    const balance=balances.get(a.id);
-   node('li',a.label+' · '+(balance?.hasOpening?currencyMoney(balance.cents/100,a.currency):
+   node('li',a.label+' · '+(balance?.excludedFromTotals?'Hors des totaux':balance?.hasOpening?currencyMoney(balance.cents/100,a.currency):
     'Solde incomplet · '+currencyMoney((balance?.cents ?? 0)/100,a.currency)+' enregistré')+(a.active?'':' · Inactif'),list);
   }
  }
@@ -313,6 +313,11 @@ function overview(parent){
     const card=node('section',null,area,{class:'cash-cycle'});
     const account=accountMap.get(c.accountId);
     node('h4',account.label,card);
+    if(balances.get(account.id)?.excludedFromTotals){
+     node('p','Inactive · Hors des totaux',card);
+     action(card,'Historique des comptages et clôtures',()=>cashHistory(c.accountId,account.label));
+     continue;
+    }
     const values=node('div',null,card,{class:'metrics'});
     metric(values,'Caisse de départ',c.openingComplete?fm(c.start):'Solde initial à renseigner');
     metric(values,'Entrées de caisse',fm(c.in),'success','large');
@@ -346,17 +351,20 @@ function overview(parent){
    const banks=accounts.filter(a=>a.currency===currency && a.type==='bank');
    node('h4','Comptes bancaires',area);
    if(banks.length)bankGroups(area,data,banks);else node('p','Aucun compte bancaire dans cette devise.',area);
-   const sum=rows=>rows.every(a=>balances.get(a.id)?.hasOpening)?
-    rows.reduce((total,a)=>total+balances.get(a.id).cents,0):null;
+   const sum=accounts=>{
+    const rows=accounts.map(a=>balances.get(a.id)).filter(balance=>!balance?.excludedFromTotals);
+    return rows.every(balance=>balance?.hasOpening)?rows.reduce((total,balance)=>total+balance.cents,0):null;
+   };
    const bankTotal=sum(banks);
    const theoretical=sum(accounts.filter(a=>a.currency===currency));
-   const canTotal=bankTotal!==null && cash.length && cash.every(c=>c.draft || c.count);
+   const countedCash=cash.filter(c=>!balances.get(c.accountId)?.excludedFromTotals);
+   const canTotal=bankTotal!==null && countedCash.length && countedCash.every(c=>c.draft || c.count);
    const capital=type=>data.loanTotals?.[currency]?.[type] ?? 0;
    const credits=capital('loanGranted'), debts=capital('borrowing');
    const totals=node('div',null,area,{class:'metrics'});
    metric(totals,'Total bancaire',bankTotal===null?'Solde incomplet':fm(bankTotal));
    metric(totals,'Trésorerie totale théorique',theoretical===null?'Solde incomplet':fm(theoretical),'','large');
-   metric(totals,'Trésorerie au dernier comptage réel',canTotal?fm(bankTotal+cash.reduce((total,c)=>total+(c.draft ?? c.count).real,0)):'Comptage ou solde manquant','',
+   metric(totals,'Trésorerie au dernier comptage réel',canTotal?fm(bankTotal+countedCash.reduce((total,c)=>total+(c.draft ?? c.count).real,0)):'Comptage ou solde manquant','',
     'medium');
    metric(totals,'On me doit',fm(credits),'success','large');
    metric(totals,'Je dois',fm(debts),'error','large');
@@ -1535,7 +1543,7 @@ function testCampaign(parent){
  node('p','Vérifiez la sauvegarde privée et faites approuver le plan avant de démarrer la campagne TEST.',parent);
  const form=node('form',null,parent);
  const plan=node('textarea',null,node('label','Plan de réinitialisation approuvé',form),{required:true,rows:8,spellcheck:false});
- const simulation=node('div',null,parent);
+ const simulation=node('div',null,parent,{class:'campaign-simulation'});
  node('button','Simuler',form,{type:'submit'});
  plan.oninput=()=>simulation.replaceChildren();
  formSubmit(form,async()=>{
@@ -1548,10 +1556,6 @@ function testCampaign(parent){
   node('h3','Simulation sans écriture',simulation);
   node('p','Finance '+next.revision+' → '+next.nextRevision+' · Référentiel '+next.referenceRevision,simulation);
   node('p',next.counts.transactions+' opérations et '+next.counts.mouvements+' mouvements quitteront la campagne active.',simulation);
-  table(simulation,['Compte','Solde actuel','Départ de campagne'],next.accounts.map(a=>[
-   a.label,currencyMoney(a.before.cents/100,a.currency)+(a.before.hasOpening?'':' · solde incomplet'),
-   a.after?currencyMoney(a.after.cents/100,a.currency)+(a.openingPreserved?' · ouverture conservée':''):'À renseigner'
-  ]));
   node('p','Empreinte de la simulation · '+next.fingerprint,simulation);
   action(simulation,'Démarrer la nouvelle campagne TEST',()=>editDialog('Démarrer la campagne TEST',dialog=>{
    node('p','Le journal précédent reste archivé. Les calculs de la nouvelle campagne partent des ouvertures approuvées.',dialog);
@@ -1561,6 +1565,10 @@ function testCampaign(parent){
    await api({action:'finance.write',requestId,expectedRevision:next.revision,command});
    return ()=>{simulation.replaceChildren();plan.value='';};
   },'Confirmer le démarrage','Je confirme la sauvegarde privée, la simulation et les soldes approuvés.'));
+  table(simulation,['Compte','Solde actuel','Départ de campagne'],next.accounts.map(a=>[
+   a.label,currencyMoney(a.before.cents/100,a.currency)+(a.before.hasOpening?'':' · solde incomplet'),
+   a.deactivate?'Inactif · Hors des totaux':a.after?currencyMoney(a.after.cents/100,a.currency)+(a.openingPreserved?' · ouverture conservée':''):'À renseigner'
+  ]));
  });
 }
 function properties(parent){

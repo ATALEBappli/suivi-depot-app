@@ -24,6 +24,8 @@ Le plan JSON contient la date de départ, l’empreinte SHA-256 de la sauvegarde
 
 Pour remplacer ou retirer une ouverture existante, établir d’abord sa provenance TEST et faire approuver cette décision pour le compte exact. Ajouter `"previousIsTest": true` à sa ligne approuvée. Un montant `null` retire cette ouverture uniquement de la projection TEST active. Les ouvertures d’un compte ambigu sont conservées tant que leur provenance reste indéterminée.
 
+Sur une ouverture TEST à retirer, `"deactivate": true` désactive le compte dans le même événement. Cette option exige `"amount": null` et `"previousIsTest": true`. La Synthèse et Banque signalent le compte comme hors des totaux. Un compte inactif dont le solde est inconnu reste à rapprocher en l’absence d’une exclusion TEST validée.
+
 ## Vérification de la restauration
 
 Le journal accepte une frontière de campagne et les anciens reçus restent conservés. Une répétition exacte du démarrage dans la même campagne renvoie le reçu existant. Une ancienne demande d’une campagne close est refusée.

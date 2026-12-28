@@ -53,6 +53,7 @@ dialog input[type="date"]::-webkit-date-and-time-value{min-inline-size:0;text-al
 #view details{margin:.65rem 0;padding:.6rem;border:1px solid #e0e8ef;border-radius:.6rem}
 #view summary{cursor:pointer;font-weight:650}
 .scroll td,.scroll th{white-space:nowrap}
+.campaign-simulation{min-width:0;overflow-wrap:anywhere}
 
 #notice:not(:empty),[role="alert"][data-tone]:not(:empty){border-radius:.5rem;padding:.6rem .8rem;background:#e8f1fa;color:#174e6d}
 #notice[data-tone="success"],[data-tone="success"]{background:#e5f4e9;color:#165d34}

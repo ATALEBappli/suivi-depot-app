@@ -460,10 +460,45 @@ try{
       assert.equal(historical.period,'2025-02');
       assert.equal(historical.operationDate,'2025-06-30');
       assert.equal(historical.amount,16001);
+
+      for(const [id,type,label] of [['old-bank-test','bank','Banque TEST fictive'],['old-cash-test','cash','Caisse TEST fictive']]){
+       const finance=r.api._recFinanceState_(false);
+       const result=r.api._recFinanceChecked_({action:'finance.configure',expectedRevision:finance.revision,requestId:randomUUID(),
+        record:{id,kind:'account',type,currency:'DZD',label,ownerId:'shared',active:true,opening:{date:'2025-01-01',amount:100}}});
+       assert.equal(result.ok,true,JSON.stringify(result));
+      }
+      const openings=[
+       ['cash-dzd',1000000],['cash-eur',5000],['personal-checking',200000],['personal-savings',100000],
+       ['mother-checking',150000],['mother-savings',50000],['personal-euro',2000],['mother-euro',1000],['mother-ccp',30000]
+      ].map(([accountId,amount])=>({accountId,amount,previousIsTest:true}));
+      for(const accountId of ['old-bank-test','old-cash-test'])openings.push({accountId,amount:null,previousIsTest:true,deactivate:true});
+      const campaign={date:'2025-01-01',backupHash:'a'.repeat(64),openings};
+      const journal=JSON.stringify(r.tables.rec_finance_commits);
+      await click('Paramétrage');
+      await click('Campagne TEST');
+      await page.getByLabel('Plan de réinitialisation approuvé').fill(JSON.stringify(campaign));
+      await click('Simuler');
+      await page.getByRole('heading',{name:'Simulation sans écriture'}).waitFor();
+      assert.equal(await page.getByText('Inactif · Hors des totaux',{exact:true}).count(),2);
+      assert.equal(await fits(),true);
+      assert.equal(JSON.stringify(r.tables.rec_finance_commits),journal);
+      await click('Démarrer la nouvelle campagne TEST');
+      await confirmBox().check();
+      await click('Confirmer le démarrage');
+      await dialog.waitFor({state:'detached'});
+      assert.equal(JSON.stringify(r.tables.rec_finance_commits.slice(0,-1)),journal);
+      await click('Synthèse');
+      const totals=page.locator('.metric').filter({hasText:'Trésorerie totale théorique'}).locator('strong');
+      await totals.first().waitFor();
+      assert.deepEqual((await totals.allTextContents()).map(s=>s.replace(/\s/g,'')),['1530000,00DZD','8000,00€']);
+      assert.equal(await page.getByText('Solde incomplet',{exact:true}).count(),0);
+      await click('Banque');
+      await page.locator('details[data-owner="shared"] > summary').click();
+      await page.getByText(/Banque TEST fictive · Hors des totaux · Inactif/).waitFor();
       assert.equal(await fits(),true);
       assert.equal(JSON.stringify(r.tables.transactions),legacy);
       assert.deepEqual(errors,[]);
-      console.log(`OK ${name} ${width}px — recette V1, titulaire Commun et paiement historique`);
+      console.log(`OK ${name} ${width}px — recette V1, paiement historique et totaux de campagne TEST`);
      }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
     }finally{await context.close();}
    }
