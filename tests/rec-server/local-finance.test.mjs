@@ -722,6 +722,76 @@ test('EVO-012 : confirmation, modifications historisées, écart et blocage apr�
  assert.equal(f.read('cash-history',{accountId}).events.length,5);
 });
 
+test('ANO-006 : soldes actifs, inactifs connus et inactifs sans ouverture',()=>{
+ const f=functionalV1();
+ assert.equal(f.configure({seed:true}).ok,true);
+ const date='2025-01-01';
+ for(const [id,active,amount,currency] of [
+  ['active-known',true,321,'DZD'],['active-unknown',true,null,'DZD'],
+  ['inactive-zero',false,0,'DZD'],['inactive-real',false,45,'DZD'],
+  ['inactive-unknown',false,null,'DZD'],['inactive-euros',false,70,'EUR']
+ ]){
+  const record={id,kind:'account',label:id,type:'bank',ownerId:'personal',currency,active,
+   opening:amount===null?null:{date,amount}};
+  assert.equal(f.configure({record}).ok,true);
+ }
+ for(const scope of ['overview','bank','settings']){
+  const balances=new Map(f.read(scope).balances.map(b=>[b.accountId,b]));
+  assert.equal(balances.get('active-known').cents,32100);
+  assert.equal(balances.get('active-known').hasOpening,true);
+  assert.equal(balances.get('active-unknown').hasOpening,false);
+  assert.equal(balances.get('inactive-zero').excludedFromTotals,true);
+  assert.equal(balances.get('inactive-real').cents,4500);
+  assert.equal(balances.get('inactive-real').excludedFromTotals,undefined);
+  assert.equal(balances.get('inactive-euros').cents,7000);
+  assert.equal(balances.get('inactive-unknown').hasOpening,false);
+  assert.equal(balances.get('inactive-unknown').excludedFromTotals,undefined);
+ }
+});
+
+test('ANO-006 : démarrage atomique avec neuf ouvertures et deux comptes TEST exclus',()=>{
+ const f=financeLot();
+ const extra=[['extra-fictif-bank','bank',45220],['extra-fictif-cash','cash',1000000]];
+ for(const [id,type,amount] of extra){
+  assert.equal(f.configure({record:{id,kind:'account',label:id,type,ownerId:'shared',currency:'DZD',active:true,
+   opening:{date:'2025-01-01',amount}}}).ok,true);
+ }
+ f.save(f.misc('in',42));
+ const initial=JSON.stringify(f.r.tables);
+ const requested=new Map([['cash-dzd',1000000],['cash-eur',5000],['personal-checking',200000],['personal-savings',100000],
+  ['mother-checking',150000],['mother-savings',50000],['personal-euro',2000],['mother-euro',1000],['mother-ccp',30000]]);
+ const plan={date:'2025-01-01',backupHash:'a'.repeat(64),openings:[
+  ...[...requested].map(([accountId,amount])=>({accountId,amount,previousIsTest:true})),
+  ...extra.map(([accountId])=>({accountId,amount:null,previousIsTest:true,deactivate:true}))]};
+ const denied={...plan,openings:plan.openings.map(row=>row.deactivate?{...row,amount:0}:row)};
+ assert.equal(f.read('test-campaign',{campaign:denied}).error,'INVALID_REQUEST');
+ const before=f.read('test-campaign',{campaign:plan});
+ assert.equal(before.counts.mouvements,1);
+ assert.equal(before.accounts.filter(a=>a.deactivate).length,2);
+ assert.equal(JSON.stringify(f.r.tables),initial);
+ const command={action:'start-test-campaign',plan,fingerprint:before.fingerprint,confirmed:true};
+ const requestId=randomUUID();
+ assert.equal(f.command(command,'admin',before.revision,requestId).ok,true);
+ assert.equal(f.command(command,'admin',before.revision,requestId).replayed,true);
+ const after=f.read('overview'), totals={DZD:0,EUR:0};
+ const accounts=after.records.filter(a=>a.kind==='account');
+ assert.equal(accounts.filter(a=>a.active).length,9);
+ for(const a of accounts){
+  const balance=after.balances.find(b=>b.accountId===a.id);
+  if(a.active){assert.equal(balance.cents,requested.get(a.id)*100);totals[a.currency]+=balance.cents;}
+  else{assert.equal(balance.excludedFromTotals,true);assert.equal(balance.hasOpening,false);}
+ }
+ assert.deepEqual(totals,{DZD:153000000,EUR:800000});
+ assert.equal(after.revision,before.revision+1);
+ assert.equal(f.read('bank').history.length,0);
+ assert.equal(f.read('summary').transactions.length,0);
+ assert.ok(after.cash.every(c=>!c.in && !c.out && !c.closure && !c.count));
+ const saved=JSON.parse(initial);
+ assert.deepEqual(f.r.tables.rec_finance_commits.slice(0,-1),saved.rec_finance_commits);
+ assert.deepEqual(f.r.tables.transactions,saved.transactions);
+ assert.deepEqual(f.r.tables.v2_referentiel_commits,saved.v2_referentiel_commits);
+});
+
 test('Campagne TEST : une frontière additive, avec révisions, archive intacte et preuves TEST',()=>{
  const f=financeLot(),accountId='cash-dzd';
  const old=f.save(f.misc('in',42));
