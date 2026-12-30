@@ -819,7 +819,6 @@ function entry(parent){
   const contractor=field(fields,'contractorId','Intervenant','text',[]);contractor.required=false;
   const amount=field(fields,'amount','Montant (DA)','number');amount.min='.01';amount.max='100000000';amount.step='.01';
   amount.inputMode='decimal';
-  fields.insertBefore(amount.parentElement,sourceAccount.parentElement);
   const performer=performerField(fields,data.records);
   const description=field(fields,'description','Commentaire');description.required=false;description.maxLength=300;
   const options=node('details',null,fields,{class:'entry-options'});
@@ -829,7 +828,7 @@ function entry(parent){
   const payment=choiceButtons(options,'payment','Moyen de paiement',[['cash','Caisse'],['bank','Banque']],'cash');
   const submit=node('button','Prévisualiser',fields,{type:'submit'});
   const preview=node('article',null,parent,{class:'entry-preview'});preview.hidden=true;
-  let candidates=[],pending=null,version=0,writing=false;
+  let candidates=[],pending=null,version=0,writing=false,layout;
   const special=()=>treasuryPools.some(([id])=>id===activity.value);
   const currentType=()=>special()?category.value:'';
   const incomingBank=()=>activity.value==='bank' && direction.value==='in';
@@ -843,9 +842,12 @@ function entry(parent){
    setOptions(activity,[...data.activities.filter(a=>a.id!=='bank-costs' && a.active!==false && permits(a.sense) &&
     data.categories.some(c=>c.activity===a.id && c.active!==false && permits(c.sense) &&
      (c.id!=='loyer' && c.behavior!=='rent' || direction.value==='in')))
-    .sort((a,b)=>(a.order ?? 0)-(b.order ?? 0)).map(a=>[a.id,a.siteId?(a.rental?'Location':a.id==='headm'?'Construction':
-     a.id.endsWith('-depenses')?'Maintenance, charges et impôts':a.label):a.label,a.siteId?siteName(data.sites,a.siteId):undefined]),
-    ...treasuryPools],{blank:'Choisir un bien ou une activité'});
+    .sort((a,b)=>(a.order ?? 0)-(b.order ?? 0)).map(a=>{
+     if(!a.siteId)return [a.id,a.label];
+     const group=siteName(data.sites,a.siteId);
+     const label=a.rental?'Location':a.id==='headm'?'Construction':a.id.endsWith('-depenses')?'Dépenses':null;
+     return [a.id,label?group+' — '+label:a.label,group];
+    }),...treasuryPools],{blank:'Choisir un bien ou une activité'});
   }
   const currentCategory=()=>data.categories.find(c=>c.id===category.value);
   const behavior=()=>currentCategory()?.behavior || ({loyer:'rent',caution:'deposit'})[category.value];
@@ -972,17 +974,20 @@ function entry(parent){
    toggle(counterparty,external);
    counterparty.parentElement.firstChild.textContent=type==='bankIn'?'Provenance':'Destination';
    date.parentElement.firstChild.textContent=behavior()?'Date de paiement':'Date de réalisation';
-   if(special()){
-    const firstSpecific=fields.children[3];
-    fields.insertBefore(sourceAccount.parentElement,firstSpecific);
-    fields.insertBefore(targetAccount.parentElement,sourceAccount.parentElement.nextSibling);
-    fields.insertBefore(counterparty.parentElement,targetAccount.parentElement.nextSibling);
-    fields.insertBefore(date.parentElement,counterparty.parentElement.nextSibling);
-   }else{
-    fields.insertBefore(sourceAccount.parentElement,performer.parentElement);
-    fields.insertBefore(targetAccount.parentElement,sourceAccount.parentElement);
-    fields.insertBefore(counterparty.parentElement,sourceAccount.parentElement);
-    options.insertBefore(date.parentElement,currency.container);
+   const nextLayout=bank?'bank':special()?'loan':'ordinary';
+   if(nextLayout!==layout){
+    layout=nextLayout;
+    if(bank){
+     for(const control of [sourceAccount,targetAccount,counterparty,date,amount]){
+      fields.insertBefore(control.parentElement,sub.parentElement);
+     }
+    }else{
+     for(const control of [amount,targetAccount,counterparty,sourceAccount]){
+      fields.insertBefore(control.parentElement,performer.parentElement);
+     }
+     if(layout==='loan')fields.insertBefore(date.parentElement,amount.parentElement);
+     else options.insertBefore(date.parentElement,currency.container);
+    }
    }
    toggle(targetAccount,linked);
    setOptions(targetAccount,accountOptions(data,a=>a.id!==selected?.id &&

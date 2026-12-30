@@ -257,6 +257,9 @@ try{
       await field('subcategory').selectOption('haddam-maintenance-appartements');
       assert.equal(await field('propertyId').locator('option[value]:not([value=""])').count(),1);
       await field('propertyId').selectOption(state.logements[1].id);
+      assert.equal(await field('propertyId').evaluate(control=>
+       Boolean(control.compareDocumentPosition(control.form.elements.amount)&Node.DOCUMENT_POSITION_FOLLOWING)),true);
+      assert.equal(await field('activity').locator('option:checked').textContent(),'Haddam — Dépenses');
       await field('amount').fill('3500');
       await field('performedBy').fill('Personne de recette');
       await click('Prévisualiser');
