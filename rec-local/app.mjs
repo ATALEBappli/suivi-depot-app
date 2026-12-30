@@ -51,7 +51,8 @@ const currencyMoney=(value,currency='DZD')=>currencyFormats[currency].format(val
 const rateFormat=new Intl.NumberFormat('fr-FR',{maximumSignificantDigits:10});
 const rateLabel=tx=>tx.rate?rateFormat.format(tx.rate)+' '+tx.destinationCurrency+'/'+tx.currency:'';
 const treasuryTypes={
- withdrawal:['Retrait bancaire','in'],deposit:['Dépôt bancaire','out'],transfer:['Virement','out'],exchange:['Échange de devises','out'],
+ withdrawal:['Retrait bancaire','in'],deposit:['Dépôt bancaire','out'],transfer:['Virement','out'],exchange:['Change de devises','out'],
+ bankIn:['Entrée externe','in'],bankOut:['Sortie externe','out'],
  loanGranted:['Prêt accordé','out'],borrowing:['Emprunt reçu','in'],loanRepaid:['Remboursement d’un prêt accordé','in'],
  debtRepaid:['Remboursement d’un emprunt reçu','out']
 };
@@ -107,7 +108,9 @@ async function request(path,body){
  if(!r.ok || !data.ok){
   if(data.error==='SESSION_REQUIRED'){setSession(null);render();notice(messages.SESSION_REQUIRED,'warning');}
   else if(['FORBIDDEN','AUTH_FAILED'].includes(data.error))clearReads();
-  throw Object.assign(Error(messages[data.error] || 'Contrôle REC refusé ('+(data.error || 'CONNECTION_FAILED')+').'),{code:data.error});
+  const message=data.error==='OPENING_BEFORE_MOVEMENTS' && /^\d{4}-\d{2}-\d{2}$/.test(data.latestOpeningDate ?? '')?
+   'Cette caisse possède déjà un mouvement le '+frenchDate(data.latestOpeningDate)+'. Choisissez cette date ou une date antérieure.':messages[data.error];
+  throw Object.assign(Error(message || 'Contrôle REC refusé ('+(data.error || 'CONNECTION_FAILED')+').'),{code:data.error});
  }
  return data;
 }
@@ -204,6 +207,8 @@ const payments=[['cash','Espèces'],['bank','Virement'],['card','Carte'],['chequ
 const directions=[['in','Entrée'],['out','Sortie']];
 const money=new Intl.NumberFormat('fr-FR',{maximumFractionDigits:2});
 const financeMessages={
+ INVALID_PERFORMER:'Indiquez qui a réellement effectué l’opération.',
+ OPENING_BEFORE_MOVEMENTS:'Le solde initial doit être daté au plus tard au premier mouvement de ce compte.',
  INVALID_FINANCE:'Vérifiez la date, le montant et les champs de l’opération.',
  INVALID_REFERENCE:'Le logement ou le bail ne correspond plus. Vérifiez le référentiel.',
  INVALID_ACCOUNT:'Vérifiez les comptes, leur devise et la date du solde initial.',
@@ -247,7 +252,11 @@ function setOptions(select,options,{blank}={}){
  const previous=select.value;
  select.replaceChildren();
  if(blank)node('option',blank,select,{value:''});
- for(const [value,label] of options)node('option',label,select,{value});
+ const groups=new Map();
+ for(const [value,label,group] of options){
+  if(group && !groups.has(group))groups.set(group,node('optgroup',null,select,{label:group}));
+  node('option',label,groups.get(group) ?? select,{value});
+ }
  if([...select.options].some(o=>o.value===previous))select.value=previous;
 }
 function toggle(control,visible){
@@ -262,7 +271,8 @@ function summary(parent){
 }
 function metric(parent,label,text,tone='',size=''){
  const section=node('div',null,parent,{class:'metric '+size,'data-value-tone':tone});
- node('span',label,section);node('strong',text,section);
+ node('span',label,section);
+ node('strong',text,section,/[\d]\s*(?:DZD|€|DA)$/.test(text)?{class:'metric-amount'}:{});
 }
 function accountBalances(parent,data,accounts){
  const balances=new Map((data.balances ?? []).map(b=>[b.accountId,b]));
@@ -334,15 +344,15 @@ function overview(parent){
     }
     node('p','Dernière clôture · '+(c.closure?frenchDate(c.closure.createdAt):'Aucune'),card);
     if(c.canInitialize && user.role==='admin' && account.active)
-     action(card,'Renseigner la caisse de départ',()=>initializeCash(c,account,persist));
+     action(card,'Renseigner la caisse de départ',()=>initializeCash(c,account,persist,data.records));
     if(c.draft){
      node('p','Comptage en attente de validation.',card);
      if(user.role==='admin' && account.active && !c.draftStale)
-      action(card,'Valider l’écart',()=>reviewCash(c,account,persist));
+      action(card,'Valider l’écart',()=>reviewCash(c,account,persist,data.records));
     }
-    const countAction=action(card,latest?'Modifier la caisse à date':'Renseigner la caisse à date',()=>countCash(c,account,persist));
+    const countAction=action(card,latest?'Modifier la caisse à date':'Renseigner la caisse à date',()=>countCash(c,account,persist,data.records));
     countAction.disabled=!['admin','manager'].includes(user.role) || !account.active || !c.openingComplete;
-    const closeAction=action(card,'Clôturer la caisse',()=>closeCash(c,account,persist));
+    const closeAction=action(card,'Clôturer la caisse',()=>closeCash(c,account,persist,data.records));
     closeAction.disabled=user.role!=='admin' || !account.active || !c.count || !!c.draft || c.stale || c.count.revision<=c.frontier;
     if(user.role!=='admin')node('p','La régularisation et la clôture sont réservées à un administrateur.',card);
     else if(closeAction.disabled && c.openingComplete)node('p','Pour clôturer, faites valider un comptage du cycle en cours, sans mouvement ultérieur.',card);
@@ -388,25 +398,44 @@ function cashAmount(form,currency,label){
  });
  return amount;
 }
-function initializeCash(c,account,persist){
+const personKey=value=>value.trim().normalize('NFKD').replace(/\p{M}/gu,'').toLocaleLowerCase('fr');
+const recorderLabel=id=>id===('local:'+user?.id)?user.username:id?.replace(/^local:/,'Compte REC ');
+function performerField(form,records=[]){
+ const control=field(form,'performedBy','Réalisé par');
+ control.maxLength=80;
+ const names=[...new Set(records.filter(r=>r.kind==='owner' && r.active && r.ownerType!=='collective').map(r=>r.label))];
+ const id='performers-'+crypto.randomUUID();
+ const suggestions=node('datalist',null,control.parentElement,{id});
+ for(const value of names)node('option',null,suggestions,{value});
+ control.setAttribute('list',id);
+ const identities=[user?.displayName,user?.username].filter(Boolean).map(personKey);
+ const connected=names.filter(name=>identities.includes(personKey(name)));
+ if(connected.length===1)control.value=connected[0];
+ return control;
+}
+function initializeCash(c,account,persist,records){
  editDialog('Caisse de départ · '+account.label,form=>{
   const amount=cashAmount(form,c.currency,'Montant initial');
-  const date=input(form,'date','Date de référence',todayAtParis(),'date');
-  date.max=todayAtParis();
-  return ()=>({action:'initialize',accountId:c.accountId,amount:Number(amount.value),date:date.value});
+  const today=todayAtParis(), max=c.latestOpeningDate && c.latestOpeningDate<today?c.latestOpeningDate:today;
+  const date=input(form,'date','Date de référence',max,'date');
+  date.max=max;
+  if(max!==today)node('p','Un premier mouvement existe le '+frenchDate(max)+'. Choisissez cette date ou une date antérieure.',form);
+  const performer=performerField(form,records);
+  return ()=>({action:'initialize',accountId:c.accountId,amount:Number(amount.value),date:date.value,performedBy:performer.value.trim()});
  },persist,'Confirmer la caisse de départ','Je confirme le montant et la date de départ.');
 }
-function countCash(c,account,persist){
+function countCash(c,account,persist,records){
  editDialog('Caisse à date · '+account.label,form=>{
   const last=c.draft ?? c.count;
   if(last)node('p','Dernier montant · '+currencyMoney(last.real/100,c.currency),form);
   const amount=cashAmount(form,c.currency,'Montant réellement disponible');
   node('p','Date et heure · '+frenchDate(new Date().toISOString()),form);
   node('p','Souhaitez-vous confirmer ce montant ?',form);
-  return ()=>({action:'draft',accountId:c.accountId,amount:Number(amount.value)});
+  const performer=performerField(form,records);
+  return ()=>({action:'draft',accountId:c.accountId,amount:Number(amount.value),performedBy:performer.value.trim()});
  },persist,'Confirmer le comptage','Je confirme avoir vérifié et compté la totalité de l’argent disponible dans la caisse.');
 }
-function reviewCash(c,account,persist){
+function reviewCash(c,account,persist,records){
  editDialog('Valider l’écart · '+account.label,form=>{
   node('p',cashDifference(c.draft.difference,c.currency),form,{'data-tone':c.draft.difference<0?'error':'warning'});
   const comment=input(form,'comment','Commentaire');
@@ -418,11 +447,12 @@ function reviewCash(c,account,persist){
    node('input',null,row,{type:'radio',name:'decision',value,required:true});
    row.append(label);
   }
+  const performer=performerField(form,records);
   return ()=>({action:'validate',accountId:c.accountId,countId:c.draft.eventId,theoretical:c.theoretical,
-   decision:form.elements.decision.value,comment:comment.value.trim()});
+   decision:form.elements.decision.value,comment:comment.value.trim(),performedBy:performer.value.trim()});
  },persist,'Valider le traitement');
 }
-function closeCash(c,account,persist){
+function closeCash(c,account,persist,records){
  editDialog('Clôturer · '+account.label,form=>{
   const fm=cents=>currencyMoney(cents/100,c.currency);
   table(form,['Récapitulatif','Montant'],[
@@ -430,7 +460,8 @@ function closeCash(c,account,persist){
    ['Dernier comptage réel',fm(c.count.real)],['Écart lors du comptage',fm(c.count.difference)],
    ['Décision',cashDecision(c.count.decision)]
   ]);
-  return ()=>({action:'close',accountId:c.accountId,countId:c.count.eventId});
+  const performer=performerField(form,records);
+  return ()=>({action:'close',accountId:c.accountId,countId:c.count.eventId,performedBy:performer.value.trim()});
  },persist,'Confirmer la clôture','Je confirme la clôture de cette caisse.');
 }
 function cashHistory(accountId,label){
@@ -450,7 +481,9 @@ function cashHistory(accountId,label){
     }
     if(row.comment)node('p',row.comment,block);
     if(row.decision)node('p',cashDecision(row.decision),block);
-    if(row.actor)node('p','Auteur · '+row.actor.replace(/^local:/,'Compte REC '),block);
+    if(row.performedBy)node('p','Réalisé par · '+row.performedBy,block);
+    if(row.countedPerformedBy)node('p','Comptage réalisé par · '+row.countedPerformedBy,block);
+    if(row.actor)node('p','Enregistré par · '+recorderLabel(row.actor),block);
     node('p','Identifiant · '+(row.countId ?? row.eventId),block);
    }
    more.hidden=data.nextOffset===null;offset=data.nextOffset;
@@ -566,6 +599,8 @@ function operationValues(parent,t,data){
  if(!t){node('p','Opération annulée.',parent);return;}
  table(parent,['Champ','Valeur'],[
   ['Date de réalisation',frenchDate(t.operationDate)],['Date d’enregistrement',frenchDate(t.createdAt)],
+  ['Réalisé par',t.performedBy],['Enregistré par',recorderLabel(t.recordedBy)],['Provenance ou destination',t.counterparty],
+  ['Remboursement prévu',t.dueDate && frenchDate(t.dueDate)],
   ['Sens',directions.find(([id])=>id===t.direction)?.[1]],['Site',t.siteId && siteName(data.sites,t.siteId)],
   ['Activité',t.activityLabel ?? data.activities?.find(a=>a.id===t.activity)?.label],['Catégorie',categoryTitle(data,t)],
   ['Sous-catégorie',t.subcategory],['Bien',t.unit],['Locataire',t.tenant],['Personne',t.person || t.beneficiary],
@@ -588,7 +623,8 @@ async function inspectOperation(operationId,data,reload){
   for(const event of result.history){
    const branch=node('details',null,history);
    node('summary',kinds[event.kind]+' · '+frenchDate(event.createdAt),branch);
-   if(event.actor)node('p','Auteur · '+(event.actor.startsWith('local:')?'Compte REC '+event.actor.slice(6):event.actor),branch);
+   if(event.performedBy)node('p','Réalisé par · '+event.performedBy,branch);
+   if(event.actor)node('p','Enregistré par · '+recorderLabel(event.actor),branch);
    if(event.reason)node('p',event.reason,branch);
    if(event.closures?.length)node('p','Correction rattachée à une clôture · effet financier dans le cycle ouvert.',branch);
    if(event.movements?.length)node('p','Effet financier · '+event.movements.map(x=>frenchDate(x.date)).join(' / '),branch);
@@ -600,6 +636,7 @@ async function inspectOperation(operationId,data,reload){
    form.closest('dialog').close();
    editDialog(title,editor=>{
     let values=()=>({});
+    const performer=performerField(editor,data.records);
     if(command==='correct'){
      const amount=numeric(editor,'amount','Montant',t.amount);
      amount.min='.01';
@@ -637,7 +674,7 @@ async function inspectOperation(operationId,data,reload){
     }
     if(command==='cancel')node('p','L’annulation neutralise les effets financiers et conserve la saisie originale.',editor);
     const reason=field(editor,'reason',command==='information'?'Information à ajouter':'Motif');reason.maxLength=300;
-    return ()=>({action:command,operationId,reason:reason.value.trim(),...values()});
+    return ()=>({action:command,operationId,reason:reason.value.trim(),...values(),performedBy:performer.value.trim()});
    },async (change,requestId)=>{
     await api({action:'finance.write',command:change,requestId,expectedRevision:result.revision});
     return ()=>reload(false,true);
@@ -661,10 +698,10 @@ function inspectEventJournal(data){
    if(revision!==undefined && page.revision!==revision)throw Error('Le journal a changé. Rouvrez la consultation.');
    revision=page.revision;
    const labels={transaction:'Saisie',information:'Information',correct:'Correction',reclassify:'Reclassement',
-    cancel:'Annulation',draft:'Comptage à valider',validate:'Comptage validé',regularization:'Régularisation',close:'Clôture'};
-   if(page.rows.length)table(list,['Date','Événement','Catégorie ou caisse','Montant','Motif'],page.rows.map(row=>[
+    cancel:'Annulation',draft:'Comptage à valider',validate:'Comptage validé',regularization:'Régularisation',close:'Clôture',opening:'Solde initial'};
+   if(page.rows.length)table(list,['Date','Événement','Catégorie ou caisse','Montant','Motif','Réalisé par','Enregistré par'],page.rows.map(row=>[
     frenchDate(row.createdAt),labels[row.kind],row.categoryLabel ?? data?.records?.find(a=>a.id===row.accountId)?.label,
-    Number.isFinite(row.amount)?currencyMoney(row.amount,row.currency ?? 'DZD'):'',row.reason ?? row.comment
+    Number.isFinite(row.amount)?currencyMoney(row.amount,row.currency ?? 'DZD'):'',row.reason ?? row.comment,row.performedBy,recorderLabel(row.actor)
    ]));
    else node('p','Aucun événement enregistré.',list);
    offset=page.nextOffset;more.hidden=offset===null;
@@ -749,7 +786,7 @@ function entry(parent){
   if(!parent.isConnected)return;
   const f=node('form',null,parent),fields=node('fieldset',null,f,{class:'finance-fields'});
   const direction=choiceButtons(fields,'direction','Sens de l’opération',directions,'in');
-  const activity=field(fields,'activity','Activité','text',[...data.activities.map(a=>[a.id,a.label]),...treasuryPools]);
+  const activity=field(fields,'activity','Bien ou activité','text',[...data.activities.map(a=>[a.id,a.label]),...treasuryPools]);
   const category=field(fields,'category','Catégorie','text',[]);
   const sub=field(fields,'subcategory','Sous-catégorie','text',[]);
   const site=field(fields,'siteId','Site','text',[]);
@@ -764,38 +801,51 @@ function entry(parent){
   const periodEnd=field(fields,'periodEnd','Au','date');
   const sourceAccount=field(fields,'accountId','Compte ou caisse','text',[]);
   const targetAccount=field(fields,'destinationId','Compte ou caisse de destination','text',[]);
+  const counterparty=field(fields,'counterparty','Provenance ou destination');counterparty.maxLength=120;
   const targetAmount=numeric(fields,'destinationAmount','Montant destination');
   const fee=numeric(fields,'fee','Frais en devise source','',true);
   const person=field(fields,'person','Personne concernée');
   const loan=field(fields,'loanId','Prêt ou emprunt à rembourser','text',[]);
+  const dueDate=field(fields,'dueDate','Remboursement prévu','date');dueDate.required=false;
   const beneficiary=field(fields,'beneficiary','Bénéficiaire');
   const chargeYear=field(fields,'chargeYear','Année','number');chargeYear.min='1900';chargeYear.max='9999';
   chargeYear.value=localDate().slice(0,4);
+  const chargeFrequency=field(fields,'chargeFrequency','Fréquence','text',
+   [['monthly','Mensuelle'],['quarterly','Trimestrielle'],['annual','Annuelle']]);
   const chargePeriod=field(fields,'chargePeriod','Période concernée','text',[]);
   const meter=field(fields,'meterId','Référence ou compteur','text',[]);meter.required=false;
   const meterLabel=field(fields,'meterLabel','Référence ponctuelle');
   const property=field(fields,'propertyId','Appartement ou local','text',[]);property.required=false;
   const contractor=field(fields,'contractorId','Intervenant','text',[]);contractor.required=false;
   const amount=field(fields,'amount','Montant (DA)','number');amount.min='.01';amount.max='100000000';amount.step='.01';
-  const description=field(fields,'description','Description');description.required=false;description.maxLength=300;
+  amount.inputMode='decimal';
+  fields.insertBefore(amount.parentElement,sourceAccount.parentElement);
+  const performer=performerField(fields,data.records);
+  const description=field(fields,'description','Commentaire');description.required=false;description.maxLength=300;
   const options=node('details',null,fields,{class:'entry-options'});
   node('summary','Options complémentaires',options);
-  const date=field(options,'operationDate','Date de paiement','date');date.value=localDate();
+  const date=field(options,'operationDate','Date de réalisation','date');date.value=localDate();
   const currency=choiceButtons(options,'currency','Devise',[['DZD','DZD'],['EUR','EUR']],'DZD');
   const payment=choiceButtons(options,'payment','Moyen de paiement',[['cash','Caisse'],['bank','Banque']],'cash');
   const submit=node('button','Prévisualiser',fields,{type:'submit'});
-  const preview=node('article',null,parent);preview.hidden=true;
+  const preview=node('article',null,parent,{class:'entry-preview'});preview.hidden=true;
   let candidates=[],pending=null,version=0,writing=false;
   const special=()=>treasuryPools.some(([id])=>id===activity.value);
   const currentType=()=>special()?category.value:'';
-  const optionsForType=()=>Object.entries(treasuryTypes).filter(([id,[,sense]])=>sense===direction.value &&
-    (activity.value==='loan')===['loanGranted','borrowing','loanRepaid','debtRepaid'].includes(id)).map(([id,[label]])=>[id,label]);
+  const incomingBank=()=>activity.value==='bank' && direction.value==='in';
+  const optionsForType=()=>activity.value==='bank'?
+   (incomingBank()?['deposit','transfer','exchange','bankIn']:['withdrawal','transfer','exchange','bankOut'])
+    .map(id=>[id,treasuryTypes[id][0]]):
+   ['loanGranted','borrowing','loanRepaid','debtRepaid'].filter(id=>treasuryTypes[id][1]===direction.value)
+    .map(id=>[id,treasuryTypes[id][0]]);
   const permits=sense=>!sense || sense==='both' || sense===direction.value;
   function refreshActivities(){
-   setOptions(activity,[...data.activities.filter(a=>a.active!==false && permits(a.sense) &&
+   setOptions(activity,[...data.activities.filter(a=>a.id!=='bank-costs' && a.active!==false && permits(a.sense) &&
     data.categories.some(c=>c.activity===a.id && c.active!==false && permits(c.sense) &&
      (c.id!=='loyer' && c.behavior!=='rent' || direction.value==='in')))
-    .sort((a,b)=>(a.order ?? 0)-(b.order ?? 0)).map(a=>[a.id,a.label]),...treasuryPools],{blank:'Choisir une activité'});
+    .sort((a,b)=>(a.order ?? 0)-(b.order ?? 0)).map(a=>[a.id,a.siteId?(a.rental?'Location':a.id==='headm'?'Construction':
+     a.id.endsWith('-depenses')?'Maintenance, charges et impôts':a.label):a.label,a.siteId?siteName(data.sites,a.siteId):undefined]),
+    ...treasuryPools],{blank:'Choisir un bien ou une activité'});
   }
   const currentCategory=()=>data.categories.find(c=>c.id===category.value);
   const behavior=()=>currentCategory()?.behavior || ({loyer:'rent',caution:'deposit'})[category.value];
@@ -849,13 +899,18 @@ function entry(parent){
    candidates=rentals.filter(u=>u.locataire && (!data.sites || u.siteId===site.value) && (u.actif!==false && !['travaux','construction','indisponible'].includes(u.disponibilite) || refund) &&
     (rent?(!u.arrivee || arrivesBeforePeriodEnd(u)) && (!u.depart || !from || from<u.depart):
      (!u.arrivee || u.arrivee<=date.value) && (!u.depart || date.value<u.depart || refund)));
-   const units=new Map(candidates.map(u=>[selectionKey(u),u.num+' — '+u.type]));
+   const rentalGroup=u=>data.sites?.find(s=>s.id===u.siteId)?.nom==='Maison'?'Location':
+    u.type==='Local'?'Locaux commerciaux':/^F[0-9]+$/.test(u.type)?'Appartements':undefined;
+   const units=new Map(candidates.map(u=>[selectionKey(u),[selectionKey(u),u.num+' — '+u.type,rentalGroup(u)]]));
    const incompatibleUnit=keepSelection && previousUnit && !units.has(previousUnit);
-   setOptions(unit,[...units].sort(([a],[b])=>a.localeCompare(b)),
+   setOptions(unit,[...units.values()].sort(([,a],[,b])=>a.localeCompare(b)),
     units.size===1 && !incompatibleUnit?{}:{blank:'Choisir un bien'});
    const incompatibleTenant=showTenant(keepSelection);
    if(rent && suggestCycle())return showRentals(true);
-   if(!rent)return;
+   if(!rent){
+    if(incompatibleUnit || incompatibleTenant)rentalStatus.textContent='Ce bail ne correspond plus à la date de la caution. Choisissez un bail compatible.';
+    return;
+   }
    if(incompatibleUnit || incompatibleTenant)rentalStatus.textContent=
     'Le bien ou le bail sélectionné ne correspond pas à cette période locative. Vérifiez la période ou choisissez un autre bail.';
    else if(!units.size)rentalStatus.textContent='Aucun bail ne correspond à cette période locative pour ce site.';
@@ -864,7 +919,8 @@ function entry(parent){
   function showCategory(){
    const c=currentCategory();
    eligibleSubs=(c?.subcategories ?? []).filter(s=>typeof s==='string' || s.active && permits(s.sense)).sort((a,b)=>(a.order ?? 0)-(b.order ?? 0));
-   setOptions(sub,eligibleSubs.map(s=>typeof s==='string'?[s,s]:[s.id,s.label]),{blank:'Choisir une sous-catégorie'});
+   setOptions(sub,eligibleSubs.map(s=>typeof s==='string'?[s,s]:[s.id,c?.id==='loyer'?
+    ({Apparemment:'Appartements',Locaux:'Locaux commerciaux'})[s.label] ?? s.label:s.label]),{blank:'Choisir une sous-catégorie'});
    toggle(sub,Boolean(c?.subcategories.length));
    amount.value='';lastSuggestedAmount='';
    submit.disabled=!(c || currentType()) || Boolean(c?.subcategories.length && !eligibleSubs.length);
@@ -872,8 +928,8 @@ function entry(parent){
   }
   function showActivity(){
    const a=data.activities.find(a=>a.id===activity.value);
-   const options=(data.sites ?? []).filter(s=>s.actif).map(s=>[s.id,s.nom]);
-   toggle(site,Boolean(data.sites) && !special());
+   const options=(data.sites ?? []).filter(s=>s.actif).map(s=>[s.id,siteName(data.sites,s.id)]);
+   toggle(site,Boolean(data.sites) && !special() && !a?.siteId);
    if(special()){
     setOptions(category,optionsForType(),{blank:'Choisir une opération'});
     showCategory();return;
@@ -882,7 +938,8 @@ function entry(parent){
    else{setOptions(site,options,{blank:a?.siteRequired?'Choisir un site':'Sans site'});site.required=Boolean(a?.siteRequired);}
    setOptions(category,data.categories.filter(c=>c.activity===activity.value && c.active!==false && permits(c.sense) &&
     ((c.behavior || c.id)!=='rent' && c.id!=='loyer' || direction.value==='in')).sort((a,b)=>(a.order ?? 0)-(b.order ?? 0))
-    .map(c=>[c.id,c.label]),{blank:'Choisir une catégorie'});
+    .map(c=>[c.id,({ 'misc-out':'Dépenses diverses','misc-in':'Recettes diverses' })[c.id] ?? c.label,
+     ['family-aid','donation'].includes(c.id)?'Aides et donations':undefined]),{blank:'Choisir une catégorie'});
    showCategory();
   }
   function showSpecific(){
@@ -890,8 +947,9 @@ function entry(parent){
    const linked=['withdrawal','deposit','transfer','exchange'].includes(type);
    const refund=['loanRepaid','debtRepaid'].includes(type);
    const kind=currentCategory()?.activity==='bank-costs'?'bank':payment.value;
-   const sourceFilter=a=>(special() || a.currency===(behavior()?'DZD':currency.value) && a.type===kind) &&
-    (type!=='withdrawal' || a.type==='bank') && (type!=='deposit' || a.type==='cash');
+   const bank=activity.value==='bank', external=['bankIn','bankOut'].includes(type);
+   const bankOnly=bank && (external || ['deposit','withdrawal'].includes(type));
+   const sourceFilter=a=>special()?(!bankOnly || a.type==='bank'):a.currency===(behavior()?'DZD':currency.value) && a.type===kind;
    const accounts=(data.records ?? []).filter(a=>a.kind==='account' && a.active && sourceFilter(a));
    const needsAccount=Boolean(data.records?.some(r=>r.kind==='account') || type || ['gift','periodic','misc','work'].includes(rule));
    const noChoice=!special() && kind==='cash' && accounts.length===1;
@@ -905,35 +963,67 @@ function entry(parent){
    toggle(sourceAccount,needsAccount);
    sourceAccount.parentElement.hidden=!needsAccount || noChoice;
    const selected=data.records?.find(r=>r.id===sourceAccount.value);
+   options.hidden=special();
    currency.container.hidden=special() || Boolean(behavior());
    payment.container.hidden=special() || currentCategory()?.activity==='bank-costs';
    amount.parentElement.firstChild.textContent='Montant ('+(selected?.currency || (behavior()?'DZD':currency.value))+')';
-   sourceAccount.parentElement.firstChild.textContent=type==='withdrawal'?'Compte bancaire source':type==='deposit'?'Caisse source':'Compte ou caisse';
-   targetAccount.parentElement.firstChild.textContent=type==='withdrawal'?'Caisse de destination':type==='deposit'?'Compte bancaire de destination':'Compte ou caisse de destination';
+   sourceAccount.parentElement.firstChild.textContent=bankOnly?'Compte bancaire':'Compte ou caisse';
+   targetAccount.parentElement.firstChild.textContent=incomingBank()?'Compte ou caisse de provenance':'Compte ou caisse de destination';
+   toggle(counterparty,external);
+   counterparty.parentElement.firstChild.textContent=type==='bankIn'?'Provenance':'Destination';
+   date.parentElement.firstChild.textContent=behavior()?'Date de paiement':'Date de réalisation';
+   if(special()){
+    const firstSpecific=fields.children[3];
+    fields.insertBefore(sourceAccount.parentElement,firstSpecific);
+    fields.insertBefore(targetAccount.parentElement,sourceAccount.parentElement.nextSibling);
+    fields.insertBefore(counterparty.parentElement,targetAccount.parentElement.nextSibling);
+    fields.insertBefore(date.parentElement,counterparty.parentElement.nextSibling);
+   }else{
+    fields.insertBefore(sourceAccount.parentElement,performer.parentElement);
+    fields.insertBefore(targetAccount.parentElement,sourceAccount.parentElement);
+    fields.insertBefore(counterparty.parentElement,sourceAccount.parentElement);
+    options.insertBefore(date.parentElement,currency.container);
+   }
    toggle(targetAccount,linked);
    setOptions(targetAccount,accountOptions(data,a=>a.id!==selected?.id &&
     (!selected || (type==='exchange'?a.currency!==selected.currency:a.currency===selected.currency)) &&
-    (type!=='withdrawal' || a.type==='cash') && (type!=='deposit' || a.type==='bank')),{blank:'Choisir la destination'});
+    (type!=='withdrawal' || a.type==='cash') && (type!=='deposit' || a.type==='cash')),{blank:'Choisir la destination'});
+   targetAmount.parentElement.firstChild.textContent=incomingBank()?'Montant prélevé à la provenance':'Montant reçu à destination';
    toggle(targetAmount,type==='exchange');toggle(fee,type==='exchange');
    toggle(person,['loanGranted','borrowing'].includes(type));toggle(loan,refund);
+   toggle(dueDate,['loanGranted','borrowing'].includes(type));dueDate.min=date.value;
    setOptions(loan,(data.loans ?? []).filter(l=>l.type===(type==='loanRepaid'?'loanGranted':'borrowing') &&
     (!selected || l.currency===selected.currency)).map(l=>[l.id,l.person+' · '+frenchDate(l.date)+' · '+currencyMoney(l.remainingCents/100,l.currency)+' restant']),{blank:'Choisir une référence'});
    toggle(beneficiary,rule==='gift');
-   const periodic=rule==='periodic',frequency=eligibleSubs.find(s=>s.id===sub.value)?.frequency ?? currentCategory()?.frequency;
+   const periodic=rule==='periodic';
+   const estatePeriodic=/^(maison|azzouni|haddam)-(charges|impots)$/.test(category.value);
+   const estateMaintenance=/^(maison|azzouni|haddam)-maintenance$/.test(category.value);
+   const maintenanceKind=estateMaintenance?sub.value.slice(category.value.length+1):'';
+   const frequency=estatePeriodic?chargeFrequency.value:eligibleSubs.find(s=>s.id===sub.value)?.frequency ?? currentCategory()?.frequency;
    const referenceNeeded=periodic && category.value!=='property-taxes';
-   for(const c of [chargeYear,chargePeriod,property])toggle(c,periodic);
+   const dwelling=maintenanceKind==='appartements', commercial=maintenanceKind==='locaux';
+   for(const c of [chargeYear,chargePeriod])toggle(c,periodic);
+   toggle(chargeFrequency,estatePeriodic);
+   toggle(property,periodic || dwelling || commercial);
+   property.required=dwelling || commercial;
+   property.parentElement.firstChild.textContent=dwelling?'Appartement':commercial?'Local commercial':'Appartement ou local';
    toggle(meter,referenceNeeded);
    const described=['travaux','entretien','maintenance'].includes(category.value) || ['maintenance','work'].includes(rule);
    site.required=periodic || described || Boolean(data.activities.find(a=>a.id===activity.value)?.siteRequired);
    const count=periodCount[frequency] ?? 0;
    setOptions(chargePeriod,count?Array.from({length:count},(_,i)=>[String(i+1),(periodNames[frequency] || '')+' · '+(i+1)]):[['0','Ponctuelle']]);
+   const historicalMeterCategory=estatePeriodic && (category.value.endsWith('-impots')?'property-taxes':
+    ['sonelgaz','opeor'].find(kind=>sub.value===category.value+'-'+kind));
    setOptions(meter,(data.records ?? []).filter(r=>r.kind==='meter' && r.active && r.siteId===site.value &&
-    r.categoryId===category.value).map(r=>[r.id,r.label]),{blank:'Référence ponctuelle'});
+    (r.categoryId===category.value || r.categoryId===historicalMeterCategory)).map(r=>[r.id,r.label]),{blank:'Référence ponctuelle'});
    toggle(meterLabel,referenceNeeded && !meter.value);
-   setOptions(property,(data.properties ?? []).filter(u=>u.siteId===site.value).map(u=>[u.id,u.label]),{blank:'Aucun bien'});
+   meterLabel.required=!estatePeriodic;
+   setOptions(property,(data.properties ?? []).filter(u=>u.siteId===site.value &&
+    (!dwelling && !commercial || u.active!==false && (dwelling?/^F[0-9]+$/.test(u.type):u.type==='Local')))
+    .map(u=>[u.id,u.label]),{blank:property.required?'Choisir le logement concerné':'Le bien dans son ensemble'});
    toggle(contractor,rule==='work');
    setOptions(contractor,(data.records ?? []).filter(r=>r.kind==='contractor' && r.active).map(r=>[r.id,r.label]),{blank:'Non renseigné'});
-   description.required=['misc','gift'].includes(rule) || described || category.value==='divers';
+   description.required=['misc','gift'].includes(rule) || (estateMaintenance?!['appartements','locaux','communs'].includes(maintenanceKind):described) || category.value==='divers';
    description.setCustomValidity(description.required && description.value && !description.value.trim()?'Saisissez une description.':'');
    person.parentElement.firstChild.textContent=type==='borrowing'?'Prêteur':'Bénéficiaire';
    updateRequiredMarks(f);
@@ -942,14 +1032,14 @@ function entry(parent){
   activity.onchange=showActivity;
   category.onchange=showCategory;
   site.onchange=()=>{showRentals();showSpecific();};
-  sourceAccount.onchange=meter.onchange=sub.onchange=currency.control.onchange=payment.control.onchange=showSpecific;
+  sourceAccount.onchange=meter.onchange=sub.onchange=chargeFrequency.onchange=currency.control.onchange=payment.control.onchange=showSpecific;
   unit.onchange=tenant.onchange=()=>{
    rentalStatus.textContent='';
    showTenant();
    if(behavior()==='rent' && suggestCycle())showRentals(true);
    updateRequiredMarks(f);
   };
-  date.onchange=()=>{if(behavior()==='deposit')showRentals();};
+  date.onchange=()=>{dueDate.min=date.value;if(behavior()==='deposit')showRentals(true);};
   const refreshRentalPeriod=()=>{showRentals(true);updateRequiredMarks(f);};
   periodMode.onchange=periodStart.onchange=periodEnd.onchange=refreshRentalPeriod;
   period.oninput=period.onchange=()=>{
@@ -999,12 +1089,22 @@ function entry(parent){
    const current=version,transaction=Object.fromEntries(new FormData(f));
    delete transaction.currency;delete transaction.periodMode;
    transaction.amount=Number(transaction.amount);
+   transaction.performedBy=performer.value.trim();
+   if(!transaction.dueDate)delete transaction.dueDate;
    if(transaction.description!==undefined)transaction.description=transaction.description.trim();
    for(const name of ['chargeYear','chargePeriod','destinationAmount','fee']){
     if(transaction[name]==='')delete transaction[name];
     else if(Object.hasOwn(transaction,name))transaction[name]=Number(transaction[name]);
    }
-   if(special()){transaction.type=transaction.category;delete transaction.activity;delete transaction.category;delete transaction.payment;}
+   if(special()){
+    transaction.type=transaction.category;
+    transaction.direction=treasuryTypes[transaction.type][1];
+    if(incomingBank() && transaction.destinationId){
+     [transaction.accountId,transaction.destinationId]=[transaction.destinationId,transaction.accountId];
+     if(transaction.type==='exchange') [transaction.amount,transaction.destinationAmount]=[transaction.destinationAmount,transaction.amount];
+    }
+    delete transaction.activity;delete transaction.category;delete transaction.payment;
+   }
    else if(data.sites)transaction.siteId=site.value;
    if(eligibleSubs.some(s=>typeof s!=='string' && s.id===transaction.subcategory)){
     transaction.subcategoryId=transaction.subcategory;delete transaction.subcategory;
@@ -1017,7 +1117,7 @@ function entry(parent){
    try{result=retry?{transaction:retry.preview,revision:retry.expectedRevision,previewHash:retry.previewHash}:await api({action:'finance.preview',multisite:true,scope:'entry',transaction});}
    catch(error){
     const target={INVALID_ACCOUNT:'accountId',INVALID_LOAN:'loanId',DUPLICATE_RENT:'amount',
-     INVALID_REFERENCE:behavior()?tenant.name:'siteId',INVALID_FINANCE:'amount'}[error.code];
+     INVALID_REFERENCE:behavior()?tenant.name:property.disabled?'siteId':property.name,INVALID_PERFORMER:'performedBy',INVALID_FINANCE:'amount'}[error.code];
     if(target)showFieldError(f.elements.namedItem(target),error.code==='INVALID_REFERENCE' && behavior()==='rent'?
      'Le bail doit correspondre au bien et à la période locative sélectionnés.' : error.message);
     throw error;
@@ -1030,13 +1130,14 @@ function entry(parent){
    node('h3','Prévisualisation — TEST REC',preview);
    const t=result.transaction;
    table(preview,['Champ','Valeur'],[
-    ['Sens',directions.find(([id])=>id===t.direction)?.[1]],['Activité',data.activities.find(a=>a.id===t.activity)?.label],
+    ['Sens',directions.find(([id])=>id===direction.value)?.[1]],['Activité',data.activities.find(a=>a.id===t.activity)?.label],
     ['Site',t.siteId && siteName(data.sites,t.siteId)],['Catégorie',category.selectedOptions[0].textContent],['Sous-catégorie',t.subcategory],['Bien',t.unit],['Locataire',t.tenant],
     ['Période',t.periodStart?frenchDate(t.periodStart)+' au '+frenchDate(t.periodEnd):t.period],['Date',frenchDate(t.operationDate)],['Mode de paiement',payments.find(([id])=>id===t.payment)?.[1]],
-    ['Description',t.description],['Opération',treasuryTypes[t.type]?.[0]],
+    ['Commentaire',t.description],
     ['Bénéficiaire',t.beneficiary],['Raison',t.reason],['Référence',t.meterLabel],
     ['Période de charge',t.chargeYear && [t.chargeYear,periodNames[t.frequency],t.chargePeriod || ''].filter(Boolean).join(' / ')],
-    ['Personne',t.person],['Intervenant',t.contractorLabel],
+    ['Personne',t.person],['Intervenant',t.contractorLabel],['Réalisé par',t.performedBy],
+    ['Provenance ou destination',t.counterparty],['Remboursement prévu',t.dueDate && frenchDate(t.dueDate)],
     ['Montant',currencyMoney(t.amount,t.currency)],
     ['Mouvements',t.movements?.map(m=>{const a=data.records.find(r=>r.id===m.accountId);return a.label+' · '+currencyMoney(m.cents/100,a.currency);}).join(' / ')],
     ['Taux destination / source',rateLabel(t)],['Frais',t.feeCents?currencyMoney(t.feeCents/100,t.currency):'']
@@ -1067,8 +1168,13 @@ function entry(parent){
 function action(parent,label,fn,attrs={}){
  const b=node('button',label,parent,{type:'button',...attrs});b.onclick=fn;return b;
 }
-const siteName=(sites,id)=>(sites ?? []).find(s=>s.id===id)?.nom ?? id ?? 'Site non déterminé';
-const siteOptions=(sites,financial=false)=>[['','Tous'],...(sites ?? []).map(s=>[s.id,s.nom]),
+const siteName=(sites,id)=>{
+ const persisted=(sites ?? []).find(s=>s.id===id)?.nom;
+ if(id==='depot' && (!persisted || ['Dépôt','Dépôt locatif','Azouni'].includes(persisted)))return 'Azzouni';
+ if(id==='headm' && (!persisted || /^(HEADM|HEDAM)(?: — Construction| locatif)?$/i.test(persisted)))return 'Haddam';
+ return persisted ?? id ?? 'Site non déterminé';
+};
+const siteOptions=(sites,financial=false)=>[['','Tous'],...(sites ?? []).map(s=>[s.id,siteName(sites,s.id)]),
  ...(financial?[['none','Sans site'],['unknown','Site non déterminé']]:[])];
 function editDialog(title,build,save,confirmLabel='Enregistrer',confirmation){
  const dialog=node('dialog',null,view);
@@ -1119,7 +1225,7 @@ function input(form,name,label,value='',type='text',options,optional=false){
  const control=field(form,name,label,type,options);control.value=value ?? '';control.required=!optional;return control;
 }
 function numeric(form,name,label,value,optional=false){
- const control=input(form,name,label,value,'number',null,optional);control.min='0';control.step='.01';return control;
+ const control=input(form,name,label,value,'number',null,optional);control.min='0';control.step='.01';control.inputMode='decimal';return control;
 }
 function configureCategories(parent){
  const filters=node('form',null,parent,{class:'finance-filters'});
@@ -1175,7 +1281,7 @@ function configureCategories(parent){
      const label=input(form,'label','Libellé',a?.label);label.maxLength=80;
      const sites=(data.sites ?? []).filter(s=>s.actif || s.id===a?.siteId);
      const rental=input(form,'rental','Type',String(a?.rental ?? true),'text',[['true','Location'],['false','Autre activité']]);
-     const site=input(form,'site','Site fixe',a?.siteId ?? sites[0]?.id,'text',[['','Aucun'],...sites.map(s=>[s.id,s.nom])],true);
+     const site=input(form,'site','Site fixe',a?.siteId ?? sites[0]?.id,'text',[['','Aucun'],...sites.map(s=>[s.id,siteName(sites,s.id)])],true);
      const siteRequired=input(form,'siteRequired','Site à la saisie',String(a?.siteRequired ?? false),'text',[['true','Obligatoire'],['false','Facultatif']]);
      const active=input(form,'active','État',String(a?.active!==false),'text',yesNo);
     const sense=input(form,'sense','Sens autorisé',a?.sense ?? 'both','text',senses);
@@ -1310,6 +1416,12 @@ function users(parent){
 function bank(parent){
  node('h2','Banque',parent);
  if(!enabled){node('p',messages.REC_BACKEND_DISABLED,parent);return;}
+ if(user.role!=='reader'){
+  for(const [direction,label] of directions)action(parent,label+' bancaire',()=>{
+   entryShortcut={activity:'bank',direction,accountId:account.value};
+   show('entry');
+  });
+ }
  const filters=node('form',null,parent,{class:'finance-filters'});
  filters.onsubmit=e=>e.preventDefault();
  const owners=field(filters,'owner','Titulaire','text',[['','Tous']]);
@@ -1340,10 +1452,11 @@ function bank(parent){
   for(const detail of content.querySelectorAll('details[data-owner]'))detail.open=open.has(detail.dataset.owner);
   node('h3','Historique des mouvements',content);
   if(!data.history?.length)node('p','Aucun mouvement pour ces filtres.',content);
-  else table(content,['Date','Compte','Opération','Description','Variation','Taux destination / source','Frais'],data.history.map(m=>{
+  else table(content,['Date','Compte','Opération','Description','Variation','Taux destination / source','Frais','Réalisé par','Enregistré par','Date d’enregistrement'],data.history.map(m=>{
    const a=byId.get(m.accountId);
-   return [frenchDate(m.date),a?.label,treasuryTypes[m.type]?.[0] || m.type,m.description,currencyMoney(m.cents/100,a?.currency),
-    rateLabel(m),m.feeCents?currencyMoney(m.feeCents/100,m.currency):''];
+   return [frenchDate(m.date),a?.label,treasuryTypes[m.type]?.[0] || m.type,[m.counterparty,m.description].filter(Boolean).join(' · '),
+    currencyMoney(m.cents/100,a?.currency),rateLabel(m),m.feeCents?currencyMoney(m.feeCents/100,m.currency):'',
+    m.performedBy,recorderLabel(m.recordedBy),m.createdAt && frenchDate(m.createdAt)];
   }));
   if(offset)action(content,'Précédent',()=>{offset=Math.max(0,offset-100);void reload();});
   if(data.nextOffset!==null && data.nextOffset!==undefined)action(content,'Suivant',()=>{offset=data.nextOffset;void reload();});
@@ -1393,11 +1506,15 @@ function loans(parent){
    for(const l of list){
     const detail=node('details',null,area);
     node('summary',l.person+' · '+(l.type==='loanGranted'?'On me doit':'Je dois')+' · '+fm(l.remainingCents),detail);
-    node('p',frenchDate(l.date)+' · '+(l.remainingCents?'En cours':'Terminé'),detail);
+    node('p',frenchDate(l.date)+' · '+(l.remainingCents?'En cours':'Soldé'),detail);
     node('p','Capital initial '+fm(l.initialCents)+' · Remboursé '+fm(l.initialCents-l.remainingCents)+' · Restant '+fm(l.remainingCents),detail);
+    if(l.dueDate)node('p','Remboursement prévu · '+frenchDate(l.dueDate),detail);
+    if(l.performedBy)node('p','Réalisé par · '+l.performedBy,detail);
+    if(l.recordedBy)node('p','Enregistré par · '+recorderLabel(l.recordedBy),detail);
     node('progress',null,detail,{value:l.initialCents-l.remainingCents,max:l.initialCents,'aria-label':'Capital remboursé'});
     if(user.role!=='reader' && l.remainingCents)action(detail,l.type==='loanGranted'?'Recevoir un remboursement':'Rembourser une dette',()=>go(l.type==='loanGranted'?'loanRepaid':'debtRepaid',l));
-    if(l.repayments.length)table(detail,['Date','Montant','Description'],l.repayments.map(r=>[frenchDate(r.date),fm(r.cents),r.description]));
+    if(l.repayments.length)table(detail,['Date','Montant','Description','Réalisé par','Enregistré par','Date d’enregistrement'],
+     l.repayments.map(r=>[frenchDate(r.date),fm(r.cents),r.description,r.performedBy,recorderLabel(r.recordedBy),r.createdAt && frenchDate(r.createdAt)]));
    }
   }
  }
@@ -1476,13 +1593,15 @@ function configureTreasury(parent){
      if(amount.disabled)node('p','Le solde initial est protégé par une clôture validée.',form);
      const confirmation=node('label','Confirmer la modification du solde initial et son impact financier',form);
      const confirm=node('input',null,confirmation,{type:'checkbox'});
-     const changesOpening=()=>record && (date.value!==(record.opening?.date ?? '') ||
-      (amount.value===''?null:Number(amount.value))!==(record.opening?record.opening.cents/100:null));
+     const changesOpening=()=>date.value!==(record?.opening?.date ?? '') ||
+      (amount.value===''?null:Number(amount.value))!==(record?.opening?record.opening.cents/100:null);
+     const performer=performerField(form,records);
      const reason=record?.type==='cash' && record.opening && !amount.disabled?
       input(form,'openingReason','Motif de la correction','','text',null,true):null;
      if(reason)reason.maxLength=300;
      function updateConfirmation(){
       confirmation.hidden=!changesOpening();confirm.required=!confirmation.hidden;
+      toggle(performer,!confirmation.hidden);
       if(reason){toggle(reason,!confirmation.hidden);reason.required=!confirmation.hidden;}
      }
      amount.oninput=date.oninput=updateConfirmation;updateConfirmation();
@@ -1490,12 +1609,13 @@ function configureTreasury(parent){
       if(Boolean(amount.value)!==Boolean(date.value))throw Error('Indiquez le solde initial et sa date.');
       return {type:type.value,currency:currency.value,ownerId:owner.value,
        opening:date.value?{date:date.value,amount:Number(amount.value)}:null,confirmOpening:confirm.checked,
-       ...(reason?.required?{openingReason:reason.value.trim()}:{})};
+       ...(reason?.required?{openingReason:reason.value.trim()}:{}),
+       ...(changesOpening()?{performedBy:performer.value.trim()}:{})};
      };
     }
     if(kind==='meter'){
      const site=input(form,'siteId','Site',record?.siteId ?? '','text',[
-      ['','Choisir'],...(data.sites ?? []).filter(s=>s.actif || s.id===record?.siteId).map(s=>[s.id,s.nom])]);
+      ['','Choisir'],...(data.sites ?? []).filter(s=>s.actif || s.id===record?.siteId).map(s=>[s.id,siteName(data.sites,s.id)])]);
      const category=input(form,'categoryId','Charge ou impôt',record?.categoryId ?? '','text',[
       ['','Choisir'],...data.categories.filter(c=>c.rule==='periodic' && (c.active!==false || c.id===record?.categoryId)).map(c=>[c.id,c.label])]);
      site.disabled=category.disabled=Boolean(record);
@@ -1622,7 +1742,7 @@ function rentalView(parent,history){
   function editUnit(u,commercial=false,base=ref){
    editDialog(u?'Détail du bien':commercial?'Ajouter un local commercial':'Ajouter un appartement',form=>{
     const sites=state.sites.filter(s=>s.actif || u && s.id===unitSite(u));
-    const s=input(form,'siteId','Site',u?unitSite(u):site.value || sites[0]?.id,'text',[['','Choisir un site'],...sites.map(s=>[s.id,s.nom])]);
+    const s=input(form,'siteId','Site',u?unitSite(u):site.value || sites[0]?.id,'text',[['','Choisir un site'],...sites.map(s=>[s.id,siteName(sites,s.id)])]);
     s.disabled=Boolean(u && state.baux.some(b=>b.logementId===u.id));
     const number=input(form,'numero','Numéro du bien',u?.numero);
     const configured=(ref.references?.types.filter(t=>t.actif).map(t=>t.label) ?? ['F1','F2','F3','F4','Local',...state.logements.map(l=>l.type)]);
@@ -1835,11 +1955,11 @@ run(async()=>{const s=await request('session');setSession(s);render();$('bootstr
 function downloadWorkbook(rows,mode){
  const columns=[
   ['operationId','Opération'],['eventId','Événement'],['requestId','Demande'],['kind','Type d’événement'],['revision','Révision'],
-  ['actor','Auteur'],['operationDate','Date de réalisation'],['createdAt','Date d’enregistrement'],
+  [mode==='history'?'actor':'recordedBy','Enregistré par'],['performedBy','Réalisé par'],['operationDate','Date de réalisation'],['createdAt','Date d’enregistrement'],
   ['direction','Sens'],['siteId','Site'],['activityLabel','Activité'],['activity','Identifiant activité'],
   ['categoryLabel','Catégorie'],['category','Identifiant catégorie'],['subcategory','Sous-catégorie'],
   ['bienId','Bien'],['unit','Numéro du bien'],['bailId','Bail'],['tenant','Locataire'],['beneficiary','Bénéficiaire'],
-  ['person','Personne'],['period','Mois'],['periodStart','Début'],['periodEnd','Fin'],
+  ['person','Personne'],['counterparty','Provenance ou destination'],['dueDate','Remboursement prévu'],['period','Mois'],['periodStart','Début'],['periodEnd','Fin'],
   ['amount','Montant'],['currency','Devise'],['payment','Moyen de paiement'],['accountId','Compte ou caisse'],
   ['description','Commentaire initial'],['comment','Commentaire de caisse'],['meterLabel','Référence'],
   ['loanId','Référence du prêt'],['chargeYear','Année de charge'],['chargePeriod','Période de charge'],

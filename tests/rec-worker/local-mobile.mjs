@@ -117,7 +117,7 @@ try{
       const click=label=>page.getByRole('button',{name:label,exact:true}).click();
       const field=name=>page.locator(`#view [name="${name}"]`);
       const fits=()=>page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth);
-      const shot=async label=>{if(screenshotDir && width!==320 && name==='chromium')await page.screenshot({path:join(screenshotDir,`${label}-${width}.png`),fullPage:true});};
+      const shot=async label=>{if(screenshotDir && width<600)await page.screenshot({path:join(screenshotDir,`${name}-${label}-${width}.png`),fullPage:true});};
       const today=new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Paris'});
       await page.goto(localOrigin);
       await page.locator('#login-form [name=username]').fill(username);
@@ -144,7 +144,7 @@ try{
       await field('site').selectOption('headm');
       await page.getByText('Appartements · 1',{exact:true}).waitFor();
       await page.getByText('Locaux commerciaux · 1',{exact:true}).waitFor();
-      await click('Modifier HEADM / L01');
+      await click('Modifier Haddam / L01');
       assert.equal(await field('disponibilite').inputValue(),'construction');
       await click('Annuler');
       await page.locator('dialog').waitFor({state:'detached'});
@@ -207,6 +207,7 @@ try{
        }),true,`Le champ ${name} tient dans son formulaire à ${width} px`);
       }
       assert.equal(await field('amount').inputValue(),'18100');
+      await field('performedBy').fill('Personne de recette');
       await click('Prévisualiser');
       await page.getByRole('heading',{name:'Prévisualisation — TEST REC'}).waitFor();
       await shot('saisie');
@@ -248,6 +249,25 @@ try{
       await click('Préparer l’application en REC');
       await click('Enregistrer');
       await page.getByText('Aucune création proposée.').waitFor();
+      await click('Saisie');
+      await click('Sortie');
+      await field('activity').selectOption('haddam-depenses');
+      assert.equal(await field('activity').locator('option[value="haddam-depenses"]').evaluate(option=>option.parentElement.label),'Haddam');
+      await field('category').selectOption('haddam-maintenance');
+      await field('subcategory').selectOption('haddam-maintenance-appartements');
+      assert.equal(await field('propertyId').locator('option[value]:not([value=""])').count(),1);
+      await field('propertyId').selectOption(state.logements[1].id);
+      await field('amount').fill('3500');
+      await field('performedBy').fill('Personne de recette');
+      await click('Prévisualiser');
+      await page.getByRole('heading',{name:'Prévisualisation — TEST REC'}).waitFor();
+      assert.equal(await fits(),true);
+      await shot('maintenance');
+      await field('category').selectOption('haddam-charges');
+      await field('subcategory').selectOption('haddam-charges-sonelgaz');
+      await field('chargeFrequency').selectOption('monthly');
+      assert.equal(await field('chargePeriod').locator('option').count(),12);
+      assert.equal(await field('meterLabel').getAttribute('required'),null);
       await click('Banque');
       await page.getByText('Soldes calculés à ce jour').waitFor();
       await page.waitForFunction(()=>document.querySelectorAll('.owner-group li').length===9);
@@ -256,8 +276,20 @@ try{
       await page.waitForFunction(()=>document.querySelectorAll('.owner-group li').length===4);
       assert.equal(await fits(),true);
       await shot('banque');
+      await click('Entrée bancaire');
+      await field('category').selectOption('bankIn');
+      await field('accountId').selectOption('personal-checking');
+      await field('counterparty').fill('Provenance fictive');
+      await field('amount').fill('300');
+      await field('performedBy').fill('Personne de recette');
+      await click('Prévisualiser');
+      await page.getByRole('heading',{name:'Prévisualisation — TEST REC'}).waitFor();
+      await page.getByText('Provenance fictive',{exact:true}).waitFor();
+      assert.equal(await fits(),true);
+      await shot('entree-bancaire');
 
       async function record(){
+       await field('performedBy').fill('Personne de recette');
        await click('Prévisualiser');
        await page.getByRole('heading',{name:'Prévisualisation — TEST REC'}).waitFor();
        await click('Confirmer l’enregistrement de TEST');
@@ -289,6 +321,7 @@ try{
       assert.equal(await field('chargeYear').isVisible(),true);
       if(width===390){
        requireLogin=true;
+       await field('performedBy').fill('Personne de recette');
        await click('Prévisualiser');
        await page.getByText('Session expirée ou révoquée.',{exact:false}).waitFor();
        await page.locator('#login-form [name=username]').fill(username.toUpperCase());
@@ -337,6 +370,7 @@ try{
       await page.getByText('Détail de l’opération',{exact:true}).waitFor();
       await click('Ajouter une information');
       await page.getByLabel('Information à ajouter').fill('Complément fictif de recette');
+      await field('performedBy').fill('Personne de recette');
       await click('Enregistrer');
       await page.locator('dialog').waitFor({state:'detached'});
       await click('Consulter le journal des événements');
@@ -356,9 +390,10 @@ try{
       const dialog=page.locator('dialog');
       const confirmBox=()=>dialog.getByRole('checkbox');
       await inCash('Renseigner la caisse de départ').click();
-      assert.equal(await dialog.locator('[name=date]').inputValue(),today);
+      assert.equal(await dialog.locator('[name=date]').inputValue(),r.api._recV2Cash_(r.api._recFinanceState_(false)).find(c=>c.accountId==='cash-dzd').latestOpeningDate);
       await dialog.locator('[name=date]').fill('2025-01-01');
       await dialog.getByLabel('Montant initial (DZD)').fill('100000');
+      await dialog.locator('[name=performedBy]').fill('Personne de recette');
       assert.equal(await dialog.getByRole('button',{name:'Confirmer la caisse de départ'}).isDisabled(),true);
       await confirmBox().check();
       await click('Confirmer la caisse de départ');
@@ -367,6 +402,7 @@ try{
       await inCash('Renseigner la caisse à date').click();
       const counted=dialog.getByLabel('Montant réellement disponible (DZD)');
       await counted.fill('114000');
+      await dialog.locator('[name=performedBy]').fill('Personne de recette');
       const confirmCount=dialog.getByRole('button',{name:'Confirmer le comptage'});
       assert.equal(await confirmCount.isDisabled(),true);
       await confirmBox().check();
@@ -381,10 +417,12 @@ try{
       await inCash('Valider l’écart').click();
       await dialog.getByLabel('Conserver uniquement le comptage').check();
       await dialog.getByLabel('Commentaire',{exact:true}).fill('Comptage fictif');
+      await dialog.locator('[name=performedBy]').fill('Personne de recette');
       await click('Valider le traitement');
       await dialog.waitFor({state:'detached'});
       await inCash('Clôturer la caisse').click();
       await dialog.getByText('Récapitulatif',{exact:true}).waitFor();
+      await dialog.locator('[name=performedBy]').fill('Personne de recette');
       assert.equal(await dialog.getByRole('button',{name:'Confirmer la clôture'}).isDisabled(),true);
       await confirmBox().check();
       await click('Confirmer la clôture');
@@ -464,7 +502,7 @@ try{
       for(const [id,type,label] of [['old-bank-test','bank','Banque TEST fictive'],['old-cash-test','cash','Caisse TEST fictive']]){
        const finance=r.api._recFinanceState_(false);
        const result=r.api._recFinanceChecked_({action:'finance.configure',expectedRevision:finance.revision,requestId:randomUUID(),
-        record:{id,kind:'account',type,currency:'DZD',label,ownerId:'shared',active:true,opening:{date:'2025-01-01',amount:100}}});
+        record:{id,kind:'account',type,currency:'DZD',label,ownerId:'shared',active:true,performedBy:'Personne de recette',opening:{date:'2025-01-01',amount:100}}});
        assert.equal(result.ok,true,JSON.stringify(result));
       }
       const openings=[

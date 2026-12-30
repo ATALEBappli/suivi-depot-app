@@ -105,7 +105,7 @@ function setup(sources){
 }
 
 const legacyRows=[{num:'01',type:'F2',etage:'RDC',locataire:'Locataire Fictif',loyer:5000}];
-const expense={activity:'famille',category:'divers',direction:'out',operationDate:'2026-12-05',amount:100,payment:'cash'};
+const expense={performedBy:'Personne de recette',activity:'famille',category:'divers',direction:'out',operationDate:'2026-12-05',amount:100,payment:'cash'};
 const finance=(action,fields={})=>({action,multisite:true,...fields});
 const change=(expectedRevision,action,data)=>({action:'v2.write',expectedRevision,requestId:'commande-'+expectedRevision,command:{action,data}});
 const readRef={action:'v2.read'};
