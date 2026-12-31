@@ -86,3 +86,28 @@ form label,fieldset{min-width:0}
 .owner-group li{margin:.4rem 0;overflow-wrap:anywhere}
 .operation-row p{margin:.2rem 0}
 progress{display:block;width:min(100%,20rem);margin:.5rem 0}
+
+.metric strong.metric-amount{white-space:nowrap;overflow-wrap:normal;font-variant-numeric:tabular-nums}
+.finance-fields select,.finance-fields input,.finance-fields>label,.entry-options{min-inline-size:0;max-inline-size:100%}
+.finance-fields .choice-buttons button{flex:1}
+.entry-preview td,.entry-preview th{white-space:normal;overflow-wrap:anywhere}
+@media(max-width:520px){
+ header{padding:.75rem}
+ h2{margin:1rem 0 .45rem;font-size:1.2rem}
+ h4{margin:.65rem 0 .35rem}
+ form,article,.settings-panel{padding:.65rem;margin:.65rem 0;border-radius:.75rem}
+ label{margin:.45rem 0}
+ input,select,textarea,button{padding:.35rem .5rem}
+ #nav{gap:.3rem;margin:.65rem 0}
+ #nav button{flex:1 1 43%;margin:0}
+ .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:.35rem}
+ .metric{padding:.42rem}
+ .metric span{font-size:.77rem;line-height:1.25}
+ .metric strong{font-size:.92rem;line-height:1.35;overflow-wrap:normal}
+ .metric.medium strong,.metric.large strong,.metric.xl strong{font-size:1.05rem}
+ .metric strong.metric-amount{font-size:clamp(.84rem,3.5vw,1.12rem)}
+ .cash-cycle{padding:.45rem 0}
+ .cash-cycle button{margin:.15rem .15rem .15rem 0}
+ #view details{padding:.45rem;margin:.45rem 0}
+ dialog{padding:.7rem;max-height:88dvh}
+}

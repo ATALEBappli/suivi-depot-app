@@ -13,7 +13,7 @@ const redirect='https://script.googleusercontent.com/macros/echo?fixture=';
 const now=()=>Date.parse('2026-11-21T12:00:00Z');
 const user={id:'99999999-9999-4999-8999-999999999999',role:'admin',version:1,authMode:'local'};
 const target={environment:'REC',scriptHash:pins.script,sheetHash:pins.sheet};
-const rent={direction:'in',activity:'depot',category:'loyer',operationDate:'2026-11-20',
+const rent={performedBy:'Personne de recette',direction:'in',activity:'depot',category:'loyer',operationDate:'2026-11-20',
   period:'2026-11',amount:18000,payment:'bank',unit:'01',description:'Lot 3 fictif'};
 const baselineGateway=readFileSync(new URL('../../fixtures/rec/lot3/gateway-v7.gs',import.meta.url),'utf8');
 
@@ -272,7 +272,7 @@ test('deux soumissions concurrentes, idempotence interversions et conflit de con
 test('révision obsolète et changement de référentiel après prévisualisation',async()=>{
   const r=fake(),{call}=connect(r);
   const previous=await preview(call);
-  const expense={direction:'out',activity:'famille',category:'divers',operationDate:'2026-11-20',amount:100,payment:'cash'};
+  const expense={performedBy:'Personne de recette',direction:'out',activity:'famille',category:'divers',operationDate:'2026-11-20',amount:100,payment:'cash'};
   assert.equal((await call(write(await preview(call,expense),expense,'depense-fictive-lot3'))).ok,true);
   assert.equal((await call(write(previous))).error,'STALE_REVISION');
   const current=await preview(call);
@@ -406,7 +406,7 @@ test('V1 : projections ciblées et échange en une exécution par requête',asyn
  const seeded=await call({action:'finance.configure',scope:'settings',seed:true,requestId:'v1-seed-fictif',
   expectedRevision:settings.result.revision});
  assert.equal(seeded.ok,true);
- const transaction={type:'exchange',direction:'out',operationDate:'2026-11-20',accountId:'cash-eur',
+ const transaction={performedBy:'Personne de recette',type:'exchange',direction:'out',operationDate:'2026-11-20',accountId:'cash-eur',
   destinationId:'cash-dzd',amount:20,destinationAmount:5000,fee:2};
  const exchange=await measure({action:'finance.preview',scope:'entry',multisite:true,transaction});
  const beforeRows=r.tables.rec_finance_commits.length;
@@ -464,8 +464,9 @@ if(process.env.REC_MEASURE_EVO_ANO==='1')test('Lot global : 1 800 écritures sur
   const overview=await measure(r,{...original,scope});
   const warm=await measure(r,{...original,scope});
   const entry=await measure(r,{...original,scope:'entry'});
-  const preview=await measure(r,{action:'finance.preview',scope:'entry',multisite:true,transaction:operation});
-  const saved=await measure(r,{...write(preview.result,operation,'measure-write'),scope:'entry',multisite:true});
+  const transaction=r===before?operation:{...operation,performedBy:'Personne de recette'};
+  const preview=await measure(r,{action:'finance.preview',scope:'entry',multisite:true,transaction});
+  const saved=await measure(r,{...write(preview.result,transaction,'measure-write'),scope:'entry',multisite:true});
   const detail=name==='lot'?await measure(r,{...original,scope:'details'}):undefined;
   if(detail)assert.equal(detail.result.rows.length,20);
   measures[name]={overview:overview.stats,secondBackendRead:warm.stats,entry:entry.stats,preview:preview.stats,

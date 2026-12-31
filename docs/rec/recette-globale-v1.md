@@ -2,7 +2,7 @@
 
 ## Conditions de départ
 
-Le propriétaire exécute la campagne sur REC après validation du nouvel état et levée explicite du gel. Utiliser uniquement des montants et libellés de test. Vérifier le bandeau TEST REC et la source « TEST REC » avant chaque saisie. Examiner l’aperçu puis confirmer une seule fois. Laisser les opérations réelles dans leur source historique.
+Le propriétaire exécute la campagne sur REC après validation du nouvel état et levée explicite du gel. Utiliser uniquement des montants et libellés de test. Vérifier le bandeau TEST REC et la source « TEST REC » avant chaque saisie. Renseigner « Réalisé par » avec la personne de recette qui exécute l’opération. Examiner l’aperçu puis confirmer une seule fois. Comparer ensuite « Réalisé par », « Enregistré par » et les dates. Laisser les opérations réelles dans leur source historique.
 
 **J** est la date de départ approuvée. Saisir J comme date de paiement pour les écritures ci-dessous. Exécuter le parcours le jour J ou ultérieurement. Une clôture utilise le jour effectif et la révision du journal pour fixer sa frontière. Les étapes sont séquentielles. Les opérations à la même date restent dans l’ordre de leur enregistrement.
 
@@ -54,25 +54,25 @@ Les autres comptes sont suivis séparément selon la décision du propriétaire.
 ### REC-05 · Maintenance et construction
 
 - Prérequis. Site sélectionnable et sous-catégorie Travaux disponible.
-- Étapes. Enregistrer une maintenance « REC V1 remplacement serrure » de 3 500 DZD en espèces, site et sous-catégorie requis. Enregistrer une dépense de construction « REC V1 maçonnerie » de 12 000 DZD sur BADR Amine Chèque, activité construction et sous-catégorie Maçonnerie. Choisir l’intervenant de test si une référence existe, ou laisser le champ facultatif vide.
+- Étapes. Enregistrer une maintenance « REC V1 remplacement serrure » de 3 500 DZD en espèces, Azzouni, Appartements, sur un appartement de recette. Vérifier d’abord le refus si le logement est vide, puis choisir le logement. Vérifier en aperçu que Parties communes ne demande que le bien et que Divers exige un commentaire. Enregistrer une dépense de construction « REC V1 maçonnerie » de 12 000 DZD sur BADR Amine Chèque, activité construction et sous-catégorie Maçonnerie. Choisir l’intervenant de test si une référence existe, ou laisser le champ facultatif vide.
 - Attendu. Caisse DZD **1 014 500**, BADR Amine Chèque **188 000**. Réussite si les dépenses et les comptes sont distincts et les sites sont affichés.
 
 ### REC-06 · Charges et impôts
 
 - Prérequis. Références relevées et fréquence du catalogue vérifiée.
-- Étapes. Saisir Sonelgaz 4 200 DZD puis OPEOR 1 800 DZD sur la caisse DZD, année de J et premier trimestre. Saisir Impôts / IRG 7 500 DZD, année de J et période annuelle, sur BADR Maman Chèque. Utiliser J comme date de paiement indépendamment de la période.
+- Étapes. Saisir Sonelgaz en deux factures de 2 000 et 2 200 DZD puis OPEOR 1 800 DZD sur la caisse DZD. Choisir Azzouni, Charges, année de J, fréquence trimestrielle et trimestre 1. Pour une facture, choisir un logement vacant de recette si disponible et saisir « Régularisation fictive – période d’un ancien occupant ». Saisir Impôts / IRG 7 500 DZD, année de J et période annuelle, sur BADR Maman Chèque. Utiliser J comme date de paiement indépendamment de la période.
 - Attendu. Caisse DZD **1 008 500**, BADR Maman Chèque **142 500**. Réussite si les références, le trimestre et l’année apparaissent et si les dépenses totalisent 13 500 DZD.
 
 ### REC-07 · Donation, aide et divers
 
 - Prérequis. Activité Famille / Divers disponible.
-- Étapes. Saisir une donation de 2 000 DZD et une aide de 1 000 DZD, bénéficiaire « REC V1 bénéficiaire », raisons « Donation fictive » et « Aide fictive ». Saisir une recette diverse de 5 500 DZD (« REC V1 recette diverse ») et une dépense diverse de 1 200 DZD (« REC V1 dépense à annuler »). Toutes sur la caisse DZD. Vérifier au préalable le refus de prévisualiser une donation sans raison.
+- Étapes. Saisir une donation de 2 000 DZD et une aide de 1 000 DZD, bénéficiaire « REC V1 bénéficiaire », raisons « Donation fictive » et « Aide fictive ». Dans Recettes diverses, choisir Vente de biens ou objets et saisir 5 500 DZD (« REC V1 recette diverse ») et choisir Transport – Taxi dans Dépenses diverses pour la sortie de 1 200 DZD (« REC V1 dépense à annuler »). Toutes sur la caisse DZD. Vérifier au préalable le refus de prévisualiser une donation sans raison.
 - Attendu. Caisse DZD **1 009 800**. Réussite si les quatre pièces affichent le bon sens et si l’opération incomplète ne laisse aucune écriture.
 
 ### REC-08 · Retrait, dépôt et virement
 
 - Prérequis. Soldes de REC-07.
-- Étapes. Retrait de 10 000 DZD de BADR Amine Chèque vers la caisse DZD. Dépôt de 6 000 DZD de la caisse DZD vers BADR Maman Chèque. Virement de 5 000 DZD de BADR Maman Chèque vers BADR Maman Livret.
+- Étapes. Retrait de 10 000 DZD de BADR Amine Chèque vers la caisse DZD. Dépôt de 6 000 DZD de la caisse DZD vers BADR Maman Chèque. Virement de 5 000 DZD de BADR Maman Chèque vers BADR Maman Livret. Dans Banque, préparer ensuite une entrée externe fictive de 300 DZD puis une sortie externe fictive de 120 DZD, avec provenance ou destination. Vérifier les signes dans chaque aperçu et annuler avant confirmation.
 - Attendu. Caisse DZD **1 013 800**, Amine Chèque **178 000**, Maman Chèque **143 500**, Maman Livret **55 000**. Réussite si les trois transferts ont deux mouvements liés et la trésorerie totale reste identique.
 
 ### REC-09 · Change EUR/DZD
@@ -84,7 +84,7 @@ Les autres comptes sont suivis séparément selon la décision du propriétaire.
 ### REC-10 · Prêt, emprunt et remboursements
 
 - Prérequis. Aucun encours de la campagne avant REC-10.
-- Étapes. Accorder 40 000 DZD à « REC V1 prêt » depuis la caisse DZD, puis enregistrer un remboursement de 10 000 DZD sur cette caisse. Recevoir 600 EUR de « REC V1 emprunt » sur la caisse EUR, puis rembourser 150 EUR depuis celle-ci. Essayer une prévisualisation de remboursement supplémentaire de 451 EUR.
+- Étapes. Accorder 40 000 DZD à « REC V1 prêt » depuis la caisse DZD avec un remboursement prévu à J + 30 jours, puis enregistrer un remboursement de 10 000 DZD sur cette caisse. Recevoir 600 EUR de « REC V1 emprunt » sur la caisse EUR, puis rembourser 150 EUR depuis celle-ci. Essayer une prévisualisation de remboursement supplémentaire de 451 EUR.
 - Attendu. Caisse DZD **984 500**, caisse EUR **5 443**. Créance restante **30 000 DZD**, dette restante **450 EUR**. Réussite si le remboursement de 451 EUR est refusé et le capital est hors résultats définitifs.
 
 ### REC-11 · Comptages équilibrés
@@ -132,7 +132,7 @@ Les autres comptes sont suivis séparément selon la décision du propriétaire.
 ### REC-18 · Ergonomie et non-régression
 
 - Prérequis. Session REC disponible sur un ordinateur et un téléphone.
-- Étapes. À 320 et 390 px, ouvrir la caisse DZD, son historique et un formulaire Annuler, puis reproduire en bureau à 1440 px. Sur Safari iPhone et Chromium, vérifier clavier numérique, séparateurs de milliers, champs de date et absence de défilement horizontal. Essayer un changement de date d’un loyer en prévisualisation, puis annuler. Contrôler le rôle lecteur et la déconnexion.
+- Étapes. À 320 et 390 px, ouvrir la caisse DZD, son historique et un formulaire Annuler, puis reproduire en bureau à 1440 px. Sur Safari iPhone et Chromium, vérifier clavier numérique, séparateurs de milliers, devises intactes et champs de date à l’intérieur du formulaire. Vérifier le défilement des tableaux à l’intérieur des cartes. Essayer un changement de date d’un loyer en prévisualisation, puis annuler. Contrôler le rôle lecteur et la déconnexion.
 - Attendu. L’interface reste lisible, les confirmations et les erreurs sont distinctes et les soldes de REC-17 restent identiques. Réussite si tous les scénarios précédents sont validés ou si chaque écart est consigné avec profil, appareil et étape reproductible.
 
 ## Soldes attendus après REC-15

@@ -12,7 +12,18 @@ function setup(properties={},extra={}){
  r.api.Utilities.computeHmacSha256Signature=(s,k)=>[...createHmac('sha256',k).update(s).digest()];r.setActor('');
  r.tables.config_logements=[['num','type','locataire','loyer'],...Array.from({length:12},(_,i)=>[String(i+1).padStart(2,'0'),i%2?'F2':'F3','LOCATAIRE FICTIF '+(i+1),i===11?22000:18000])];return r;
 }
-function signed(r,body,role='admin',change={}){const payload=JSON.stringify({version:2,timestamp:Date.now(),nonce:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url'),actor:{id,role,authVersion:1},request:body,...change});const env={action:'rec.gateway',payload,mac:mac(payload,key)},out=r.post(env);if(!out.payload)return out;assert.equal(out.mac,mac(out.payload,key));return JSON.parse(out.payload).response;}
+const performer='Personne de recette';
+function signed(r,body,role='admin',change={}){
+ if(['finance.preview','finance.write'].includes(body.action) && body.transaction){
+  body={...body,transaction:{performedBy:performer,...body.transaction}};
+ }
+ if(body.action==='finance.write' && body.command && body.command.action!=='start-test-campaign'){
+  body={...body,command:{performedBy:performer,...body.command}};
+ }
+ if(body.action==='finance.configure' && body.record?.kind==='account' && Object.hasOwn(body.record,'opening')){
+  body={...body,record:{performedBy:performer,...body.record}};
+ }
+ const payload=JSON.stringify({version:2,timestamp:Date.now(),nonce:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url'),actor:{id,role,authVersion:1},request:body,...change});const env={action:'rec.gateway',payload,mac:mac(payload,key)},out=r.post(env);if(!out.payload)return out;assert.equal(out.mac,mac(out.payload,key));return JSON.parse(out.payload).response;}
 const tx={direction:'in',activity:'depot',category:'loyer',operationDate:'2026-11-20',period:'2026-11',amount:18000,payment:'bank',unit:'01',description:'TEST FICTIF'};
 test('12 logements fictifs / 220000 DA : lectures et prévisualisations sans écriture ni activation V2',()=>{const r=setup(),before=JSON.stringify(r.tables);const ref=signed(r,{action:'rec.reference'},'reader');assert.equal(ref.ok,true);assert.equal(ref.units.length,12);assert.equal(ref.units.reduce((s,u)=>s+u.loyer,0),220000);const simulation=signed(r,{action:'v2.simulate',rows:ref.units.map(u=>({...u,etage:'RDC'}))});assert.equal(simulation.report.creations,12);for(const unit of ref.units){const p=signed(r,{action:'finance.preview',transaction:{...tx,unit:unit.num,amount:unit.loyer}},'manager');assert.equal(p.ok,true);assert.equal(p.transaction.tenant,unit.locataire);assert.equal(p.transaction.testOnly,true);assert.equal(p.transaction.period,'2026-11');assert.equal(p.transaction.arrivee,undefined);}assert.equal(JSON.stringify(r.tables),before);assert.deepEqual(r.writes,[]);assert.equal(r.props.REFERENTIEL_V2,'0');});
 test('activation V2 sans migration conserve les 12 fiches historiques comme source de prévisualisation',()=>{
@@ -419,7 +430,7 @@ test('V1 : ouverture datée, retraits, dépôts, virements, change bidirectionne
  assert.equal(tx.rate,0.04);assert.equal(tx.feeCents,500);assert.equal(tx.movements.length,2);
  assert.equal(f.preview(treasury('transfer','out',12,'cash-eur',{destinationId:'cash-dzd'})).error,'INVALID_FINANCE');
  assert.equal(f.preview(treasury('withdrawal','in',12,'personal-checking',{destinationId:'cash-dzd',operationDate:'2024-01-01'})).error,'INVALID_ACCOUNT');
- assert.equal(f.configure({record:{...account,opening:{amount:1000,date:'2026-01-01'},confirmOpening:true}}).error,'INVALID_ACCOUNT');
+ assert.equal(f.configure({record:{...account,opening:{amount:1000,date:'2026-01-01'},confirmOpening:true}}).error,'OPENING_BEFORE_MOVEMENTS');
  assert.equal(f.configure({record:{...account,currency:'EUR'}}).error,'ACCOUNT_LOCKED');
  const legacy=f.read(undefined);
  assert.equal(legacy.transactions.length,0);
@@ -664,7 +675,7 @@ test('EVO-012 : ouverture réservée, correction motivée et refus avant le prem
  assert.equal(signed(f.r,make({...opening,confirmed:false})).error,'INVALID_REQUEST');
  f.save({direction:'in',activity:'famille',category:'misc-in',operationDate:v1Day,amount:50,
   description:'Recette fictive',siteId:'',accountId:'cash-dzd'});
- assert.equal(signed(f.r,make({...opening,date:'2025-11-21'})).error,'INVALID_ACCOUNT');
+ assert.equal(signed(f.r,make({...opening,date:'2025-11-21'})).error,'OPENING_BEFORE_MOVEMENTS');
  const body=make(opening);
  assert.equal(signed(f.r,body).ok,true);
  assert.equal(signed(f.r,body).replayed,true);
@@ -970,4 +981,99 @@ test('EVO-011 : une correction est atomique après interruption et rejouable uni
  assert.equal(f.cash('cash-eur').theoretical,41000);
  assert.equal(f.cash().theoretical,12000000);
  assert.equal(f.read('operation',{operationId:command.operationId}).history.length,2);
+});
+
+test('Stabilisation V1 : dépenses rattachées au site, logement pertinent et périodes réutilisables',()=>{
+ const f=functionalV1();
+ const reference=(action,data)=>{
+  const prior=signed(f.r,{action:'v2.read'});
+  const result=signed(f.r,{action:'v2.write',expectedRevision:prior.revision,requestId:randomUUID(),command:{action,data}});
+  assert.equal(result.ok,true,JSON.stringify(result));
+ };
+ reference('site',{nom:'Maison',actif:true});
+ reference('logement',{siteId:'depot',numero:'01',type:'F2',actif:true});
+ reference('logement',{siteId:'depot',numero:'L01',type:'Local',actif:true});
+ reference('logement',{siteId:'headm',numero:'02',type:'F2',actif:true});
+ assert.equal(f.configure({seed:true}).ok,true);
+ const previous=f.read('settings'), construction=previous.categories.find(c=>c.id==='construction');
+ const historique={...construction,subcategories:[...construction.subcategories,
+  {id:'artisan-historique',label:'Libellé historique fictif',sense:'out',active:true,order:10}]};
+ assert.equal(f.configure({category:historique}).ok,true);
+ const plan=f.read('settings').seedPlan;
+ assert.equal(plan.categories.length,0);
+ assert.equal(plan.activities.length,0);
+ assert.deepEqual(f.read('settings').categories.find(c=>c.id==='construction'),historique);
+ const {state}=signed(f.r,{action:'v2.read'});
+ const [appartement,local,autreSite]=state.logements;
+ const base={direction:'out',activity:'azzouni-depenses',category:'azzouni-maintenance',subcategoryId:'azzouni-maintenance-appartements',
+  operationDate:v1Day,amount:42,siteId:'depot',accountId:'cash-dzd'};
+ assert.equal(f.preview(base).error,'INVALID_REFERENCE');
+ assert.equal(f.preview({...base,propertyId:local.id}).error,'INVALID_REFERENCE');
+ assert.equal(f.preview({...base,propertyId:autreSite.id}).error,'INVALID_REFERENCE');
+ assert.equal(f.preview({...base,propertyId:appartement.id}).transaction.bienId,appartement.id);
+ assert.equal(f.preview({...base,subcategoryId:'azzouni-maintenance-communs',propertyId:appartement.id}).error,'INVALID_REFERENCE');
+ assert.equal(f.preview({...base,subcategoryId:'azzouni-maintenance-locaux',propertyId:local.id}).ok,true);
+ assert.equal(f.preview({...base,subcategoryId:'azzouni-maintenance-divers'}).ok,false);
+ assert.equal(f.preview({...base,subcategoryId:'azzouni-maintenance-divers',description:'Dépense fictive'}).ok,true);
+ const charge={...base,category:'azzouni-charges',subcategoryId:'azzouni-charges-sonelgaz',propertyId:appartement.id,
+  chargeYear:2025,chargePeriod:2,chargeFrequency:'monthly',description:'Régularisation fictive – logement vacant'};
+ for(const frequency of ['monthly','quarterly','annual']){
+  const transaction={...charge,chargeFrequency:frequency,chargePeriod:frequency==='annual'?1:2};
+  assert.equal(f.preview(transaction).transaction.frequency,frequency);
+  f.save(transaction);
+ }
+ assert.equal(f.configure({record:{id:'compteur-fictif',kind:'meter',active:true,label:'Compteur fictif',
+  siteId:'depot',categoryId:'sonelgaz'}}).ok,true);
+ assert.equal(f.preview({...charge,meterId:'compteur-fictif'}).transaction.meterLabel,'Compteur fictif');
+ assert.equal(f.preview({...charge,subcategoryId:'azzouni-charges-opeor',meterId:'compteur-fictif'}).ok,false);
+ assert.equal(f.preview({...charge,chargeFrequency:'weekly'}).ok,false);
+ assert.equal(f.preview({...charge,chargeFrequency:'annual',chargePeriod:2}).ok,false);
+ f.save(charge);
+ assert.equal(f.read('summary').transactions.length,4);
+ assert.equal(f.read('settings').sites.length,state.sites.length);
+});
+
+test('Stabilisation V1 : auteur authentifié, transferts internes, banque externe et échéance facultative',()=>{
+ const f=functionalV1();
+ assert.equal(f.configure({seed:true}).ok,true);
+ const receipt=treasury('bankIn','in',120,'personal-checking',{counterparty:'Provenance fictive'});
+ assert.equal(f.preview({...receipt,performedBy:undefined}).error,'INVALID_PERFORMER');
+ assert.equal(f.preview({...receipt,performedBy:'   '}).error,'INVALID_PERFORMER');
+ assert.equal(f.preview({...receipt,recordedBy:'Auteur falsifié'}).ok,false);
+ assert.equal(f.preview({...receipt,createdAt:'2026-12-30'}).ok,false);
+ assert.equal(f.preview({...receipt,accountId:'cash-dzd'}).error,'INVALID_ACCOUNT');
+ const input=f.save({...receipt,performedBy:'Personne A'});
+ const out=f.save(treasury('bankOut','out',45,'personal-checking',{counterparty:'Destination fictive'}));
+ const transfer=f.save(treasury('transfer','out',10,'personal-checking',{destinationId:'mother-checking'}));
+ assert.equal(f.write(input).replayed,true);
+ for(const [request,financialClass] of [[input,'revenue'],[out,'expense'],[transfer,'transfer']]){
+  const t=f.read('summary').transactions.find(t=>t.requestId===request.requestId);
+  assert.equal(t.financialClass,financialClass);
+  assert.equal(t.recordedBy,'local:'+id);
+  assert.match(t.createdAt,/T/);
+  assert.equal(t.performedBy,request===input?'Personne A':performer);
+ }
+ const totals=f.read('details',{source:'v2',period:'custom',start:'2025-01-01',end:'2025-12-31'}).totals.DZD;
+ assert.deepEqual(totals,{in:12000,out:4500,count:3});
+ const draft=treasury('loanGranted','out',100,'cash-eur',{person:'Bénéficiaire fictif',dueDate:'2025-12-01'});
+ assert.equal(f.preview({...draft,dueDate:'2025-11-19'}).error,'INVALID_LOAN');
+ f.save(draft);
+ assert.equal(f.read('loans').loans[0].dueDate,'2025-12-01');
+});
+
+test('Stabilisation V1 : date admissible de la caisse et absence d’écriture sur refus',()=>{
+ const f=functionalV1();
+ assert.equal(f.configure({seed:true}).ok,true);
+ for(const [operationDate,amount] of [['2025-11-20',200000],['2024-03-03',200000]]){
+  f.save({direction:'in',activity:'famille',category:'misc-in',operationDate,amount,description:'Recette fictive',siteId:'',accountId:'cash-dzd'});
+ }
+ const prior=f.read('overview'), snapshot=JSON.stringify(f.r.tables);
+ assert.equal(prior.cash.find(c=>c.accountId==='cash-dzd').latestOpeningDate,'2024-03-03');
+ const cmd=(date,expectedRevision=prior.revision)=>signed(f.r,{action:'finance.write',requestId:randomUUID(),expectedRevision,
+  command:{action:'initialize',accountId:'cash-dzd',date,amount:1000000,confirmed:true}});
+ assert.equal(cmd('2026-12-30',prior.revision-1).error,'STALE_REVISION');
+ assert.deepEqual(cmd('2025-11-20'),{ok:false,error:'OPENING_BEFORE_MOVEMENTS',latestOpeningDate:'2024-03-03'});
+ assert.equal(JSON.stringify(f.r.tables),snapshot);
+ assert.equal(cmd('2024-03-03').ok,true);
+ assert.equal(f.read('overview').cash.find(c=>c.accountId==='cash-dzd').theoretical,140000000);
 });

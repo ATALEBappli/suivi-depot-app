@@ -273,7 +273,7 @@ function _recFinanceState_(create,context){
  if(sheet && sheet.getLastRow()>0 && (sheet.getLastColumn()!==4 || JSON.stringify(sheet.getRange(1,1,1,4).getValues()[0])!==JSON.stringify(REC_FINANCE_HEADER)))throw Error('INVALID_FINANCE_SCHEMA');
  const rows=sheet?sheet.getDataRange().getValues().slice(1):[];
  let categories=[...RecFinance.defaults], campaignRevision=0;
- const operations=new Map(), postings=[], cashEvents=[], activityById=new Map(RecFinance.activities.map(a=>[a.id,a])), rawRecords=new Map(),commonCashIds=new Set();
+ const operations=new Map(), postings=[], cashEvents=[], openingEvents=[], activityById=new Map(RecFinance.activities.map(a=>[a.id,a])), rawRecords=new Map(),commonCashIds=new Set();
  const accountUse=new Set(),openingLocks=new Set(),excludedTestAccounts=new Set();
  const post=entry=>{
   postings.push(entry);
@@ -291,6 +291,11 @@ function _recFinanceState_(create,context){
    for(const record of event.records){
     const prior=rawRecords.get(record.id);
     rawRecords.set(record.id,record);
+    if(event.performedBy && record.kind==='account' && JSON.stringify(record.opening ?? null)!==JSON.stringify(prior?.opening ?? null)){
+     openingEvents.push({kind:'opening',...meta,accountId:record.id,currency:record.currency,
+      operationDate:record.opening?.date,amount:record.opening?record.opening.cents/100:null,performedBy:event.performedBy,
+      previousOpening:prior?.opening ?? null,reason:event.openingReason});
+    }
     if(_recCommonCash_(record))commonCashIds.add(record.id);
     if(record.kind==='account' && (record.opening || record.active && prior?.active===false))excludedTestAccounts.delete(record.id);
    }
@@ -301,6 +306,7 @@ function _recFinanceState_(create,context){
    operations.clear();
    postings.length=0;
    cashEvents.length=0;
+   openingEvents.length=0;
    const approvedRemovals=new Set((JSON.parse(event.input ?? '{}').plan?.openings ?? [])
     .filter(row=>row.amount===null && row.previousIsTest===true).map(row=>row.accountId));
    for(const {accountId,opening,deactivate} of event.openings){
@@ -321,14 +327,14 @@ function _recFinanceState_(create,context){
    const financialClass=t.financialClass || (t.type?'principal':
     RecFinance.behavior(category ?? {id:t.category})==='deposit'?'deposit':t.direction==='in'?'revenue':'expense');
    const operationId=event.operationId ?? r[0];
-   const tx={...t,financialClass,requestId:r[0],operationId,createdAt:r[2],categoryLabel:t.categoryLabel || category?.label,activityLabel:t.activityLabel || activityById.get(t.activity)?.label};
+   const tx={...t,financialClass,requestId:r[0],operationId,createdAt:r[2],recordedBy:r[3],categoryLabel:t.categoryLabel || category?.label,activityLabel:t.activityLabel || activityById.get(t.activity)?.label};
    operations.set(operationId,{original:tx,effective:tx,history:[{kind:'transaction',...meta}]});
    post({operationId,date:tx.operationDate,movements:tx.movements ?? [],revision:meta.revision});
   }else if(event.kind==='operation-change'){
    const operation=operations.get(event.operationId);
    if(!operation || operation.history.at(-1).eventId!==event.previousEventId)throw Error('INVALID_FINANCE_SCHEMA');
    operation.effective=event.after;
-   operation.history.push({kind:event.change,...meta,reason:event.reason,before:event.before,after:event.after,
+   operation.history.push({kind:event.change,...meta,reason:event.reason,performedBy:event.performedBy,before:event.before,after:event.after,
     movements:event.postings,closures:event.closures});
    for(const posting of event.postings)post({...posting,operationId:event.operationId,revision:meta.revision});
   }else if(event.kind==='cash-event'){
@@ -351,7 +357,7 @@ function _recFinanceState_(create,context){
   if(account.type==='cash')records.set(id,{...account,ownerId:collective.id});
  }
  return {sheet,rows,categories,activityList,transactions,records,rawRecords,collective,commonCashIds,
-  operations,postings,cashEvents,accountUse,openingLocks,excludedTestAccounts,campaignRevision,revision:rows.length};
+  operations,postings,cashEvents,openingEvents,accountUse,openingLocks,excludedTestAccounts,campaignRevision,revision:rows.length};
 }
 // Source de migration immuable : jamais la projection V2, même après activation.
 function _recReference_(context){return {ok:true,environment:'REC',units:_readLegacyConfigLogements_(context).map(u=>({num:String(u.num),type:u.type,locataire:u.locataire,loyer:u.loyer}))};}
@@ -375,8 +381,9 @@ function _recFinanceInput_(input){
 function _recFinanceChecked_(body,context){
  try{return _recFinance_(body,context);}
  catch(e){
-  const codes=['FORBIDDEN','INVALID_CATALOG','INVALID_FINANCE','INVALID_REFERENCE','INVALID_REQUEST','PREVIEW_CHANGED','STALE_REVISION','IDEMPOTENCY_CONFLICT','DUPLICATE_RENT','COMMIT_TOO_LARGE','INVALID_ACCOUNT','INVALID_LOAN','INVALID_FIELDS','INVALID_INPUT','INVALID_COUNT','COUNT_STALE','COUNT_CONFIRMATION_REQUIRED','OPENING_REASON_REQUIRED','ACCOUNT_LOCKED','INVALID_CHANGE','OPERATION_CANCELLED','AMBIGUOUS_TEST_DATA'];
-  return {ok:false,error:codes.includes(e.message)?e.message:'REC_REQUEST_FAILED'};
+  const codes=['FORBIDDEN','INVALID_CATALOG','INVALID_FINANCE','INVALID_REFERENCE','INVALID_REQUEST','PREVIEW_CHANGED','STALE_REVISION','IDEMPOTENCY_CONFLICT','DUPLICATE_RENT','COMMIT_TOO_LARGE','INVALID_ACCOUNT','INVALID_LOAN','INVALID_FIELDS','INVALID_INPUT','INVALID_PERFORMER','OPENING_BEFORE_MOVEMENTS','INVALID_COUNT','COUNT_STALE','COUNT_CONFIRMATION_REQUIRED','OPENING_REASON_REQUIRED','ACCOUNT_LOCKED','INVALID_CHANGE','OPERATION_CANCELLED','AMBIGUOUS_TEST_DATA'];
+  return {ok:false,error:codes.includes(e.message)?e.message:'REC_REQUEST_FAILED',
+   ...(e.message==='OPENING_BEFORE_MOVEMENTS'?{latestOpeningDate:e.latestOpeningDate}:{})};
  }
 }
 function _recV1Transactions_(context = _sheetContext_()){
@@ -501,7 +508,7 @@ function _recFinance_(body,context){
    return {...t,...(projected?{financialClass}:{}),id:'v2:'+t.requestId,source:'v2',siteId:t.siteId ?? fixedSite ?? null,
     siteStatus:t.siteId || fixedSite?'known':Object.hasOwn(t,'siteId')?'none':'unknown'};
   }),...(scope==='summary' || scope==='settings'?{}:{rentals:_recFinanceRentals_(ref.state,context).filter(u=>modern || u.siteId==='depot')}),
-    ...(scope==='entry'?{properties:ref.state.logements.map(l=>({id:l.id,siteId:ReferentielV2.siteOf(l),label:l.numero+' — '+l.type}))}:{}),
+    ...(scope==='entry'?{properties:ref.state.logements.map(l=>({id:l.id,siteId:ReferentielV2.siteOf(l),label:l.numero+' — '+l.type,type:l.type,active:l.actif}))}:{}),
     ...(scope==='settings' && _recVerifiedActor_.role==='admin'?{seedPlan:_recV1SeedPlan_(state,sites)}:{})};
   }
   if(body.action==='finance.configure'){
@@ -521,8 +528,12 @@ function _recFinance_(body,context){
      _recV1Assert_(state.categories.length+plan.categories.length<=500,'INVALID_CATALOG');
      RecFinance.catalog(plan.categories,[...state.activityList,...plan.activities],true,500);
     }
+    const previous=state.rawRecords.get(body.record?.id);
+    const changedOpening=body.record?.kind==='account' &&
+     JSON.stringify(previous?.opening ?? null)!==JSON.stringify(plan.records.at(-1)?.opening ?? null);
     return _recFinanceAppend_(body,state,{kind:'treasury-settings',input,records:plan.records,categories:plan.categories,activities:plan.activities,
-     previousRecords:body.record?.id?[state.rawRecords.get(body.record.id) ?? null]:[],
+     previousRecords:body.record?.id?[previous ?? null]:[],
+     ...(changedOpening?{performedBy:_recPerformer_(body.record.performedBy)}:{}),
      ...(body.record?.openingReason?{openingReason:_recV1Text_(body.record.openingReason,300)}:{})},context);
    }
    if(prior && (body.category || body.activity)){
@@ -600,7 +611,7 @@ function _recFinance_(body,context){
   const eligible=units.filter(u=>!ReferentielV2.unavailable({...u,actif:u.actif!==false}) || refund);
   const allowLegacySiteless=body.multisite===undefined &&
     PropertiesService.getScriptProperties().getProperty('REC_LEGACY_SITELESS_CHARGES')==='1';
-  const {accountId,beneficiary,reason,chargeYear,chargePeriod,meterId,meterLabel,propertyId,contractorId,...standard}=draft || {};
+  const {accountId,beneficiary,reason,chargeYear,chargePeriod,chargeFrequency,meterId,meterLabel,propertyId,contractorId,performedBy,...standard}=draft || {};
   const account=state.records.get(accountId);
   if(accountId){
    standard.payment=account?.type==='cash'?'cash':(draft.payment && draft.payment!=='cash'?draft.payment:'bank');
@@ -613,7 +624,7 @@ function _recFinance_(body,context){
   if(body.scope==='entry'){
    transaction.activityLabel=activity.label;
    if(['work','maintenance'].includes(category.rule) || ['travaux','entretien','maintenance'].includes(category.id)){
-    _recV1Assert_(transaction.siteId && transaction.description);
+    _recV1Assert_(transaction.siteId && (_recMaintenanceCategory_(category) || transaction.description));
    }
   }
   if(body.scope==='entry')transaction.financialClass=behavior==='deposit'?'deposit':transaction.direction==='in'?'revenue':'expense';
@@ -631,6 +642,7 @@ function _recFinance_(body,context){
  }finally{if(lock)lock.releaseLock();}
 }
 function _recV1Finish_(body,state,ref,transaction,input,context){
+  transaction.performedBy=_recPerformer_(body.transaction?.performedBy);
   const previewHash=_recHex_(JSON.stringify({revision:state.revision,referenceRevision:ref.revision,transaction}));
   if(body.action==='finance.preview')return {ok:true,environment:'REC',testOnly:true,revision:state.revision,transaction,previewHash};
   if(body.action!=='finance.write')throw Error('FORBIDDEN');
@@ -711,7 +723,7 @@ function _recTestCampaignWrite_(body,state,context){
 // Projection du journal REC : un événement métier porte l'ensemble de ses mouvements.
 const REC_PERIODS={once:0,monthly:12,bimonthly:6,quarterly:4,semiannual:2,annual:1};
 const REC_TREASURY_TYPES={
- withdrawal:'in',deposit:'out',transfer:'out',exchange:'out',
+ withdrawal:'in',deposit:'out',transfer:'out',exchange:'out',bankIn:'in',bankOut:'out',
  loanGranted:'out',borrowing:'in',loanRepaid:'in',debtRepaid:'out'
 };
 const REC_V1_SEEDS=(()=>{
@@ -766,6 +778,17 @@ function _recV1Text_(value,max=120){
  _recV1Assert_(typeof value==='string' && value.trim() && value.length<=max && !/[\x00-\x1f]/.test(value));
  return value.trim();
 }
+function _recPerformer_(value){
+ _recV1Assert_(typeof value==='string' && value.trim() && value.length<=80 && !/[\x00-\x1f]/.test(value),'INVALID_PERFORMER');
+ return value.trim();
+}
+function _recLatestOpeningDate_(state,id){
+ let earliest=null;
+ for(const posting of state.postings){
+  if((earliest===null || posting.date<earliest) && posting.movements.some(m=>m.accountId===id))earliest=posting.date;
+ }
+ return earliest;
+}
 function _recV1Date_(value){
  _recV1Assert_(typeof value==='string' && /^\d{4}-\d{2}-\d{2}$/.test(value));
  const date=new Date(value);
@@ -805,7 +828,10 @@ function _recV1Record_(input,state,sites){
   }));
   if(input.opening!==null && input.opening!==undefined){
    record.opening={date:_recV1Date_(input.opening.date),cents:_recV1Money_(input.opening.amount,-10000000000)};
-   _recV1Assert_(!state.postings.some(p=>p.date<record.opening.date && p.movements.some(m=>m.accountId===id)),'INVALID_ACCOUNT');
+   const latestOpeningDate=_recLatestOpeningDate_(state,id);
+   if(latestOpeningDate && record.opening.date>latestOpeningDate){
+    throw Object.assign(Error('OPENING_BEFORE_MOVEMENTS'),{latestOpeningDate});
+   }
   }
   const openingChanged=JSON.stringify(prior?.opening ?? null)!==JSON.stringify(record.opening ?? null);
   _recV1Assert_(!closure || !openingChanged,'ACCOUNT_LOCKED');
@@ -861,7 +887,30 @@ function _recV1SeedPlan_(state,sites){
   {id:'maison-caution',activity:rental.id,label:'Caution',behavior:'deposit',subcategories:[]},
   {id:'maison-espaces',activity:rental.id,label:'Espaces locatifs',sense:'in',subcategories:['Local 01','Local 02','Terrasse – Nedjma']}
  ]:[];
- const categories=[...REC_V1_SEEDS.categories,...maisonCategories].filter(c=>
+ const estateCategories=[];
+ for(const [key,site,label] of [['maison',maison,'Maison'],['azzouni',sites.find(s=>s.id==='depot'),'Azzouni'],
+  ['haddam',sites.find(s=>s.id==='headm'),'Haddam']]){
+  if(!site?.actif)continue;
+  const activity=key+'-depenses';
+  const existing=state.activityList.find(a=>a.id===activity);
+  if(existing && (existing.siteId!==site.id || existing.rental))continue;
+  if(!existing){
+   const activityLabel=label+' — Dépenses';
+   if(state.activityList.some(a=>_recRecordLabelKey_(a.label)===_recRecordLabelKey_(activityLabel)))continue;
+   activities.push({id:activity,label:activityLabel,siteId:site.id,rental:false,sense:'out'});
+  }
+  for(const [suffix,category,rule,frequency,subs] of [
+   ['maintenance','Maintenance','maintenance',null,[...(key==='maison'?[]:[['appartements','Appartements']]),
+    ['locaux','Locaux commerciaux'],['communs','Parties communes'],['divers','Divers']]],
+   ['charges','Charges','periodic','quarterly',[['sonelgaz','Sonelgaz'],['opeor','OPEOR'],['autres','Autres charges']]],
+   ['impots','Impôts','periodic','annual',[['irg','IRG'],['foncier','Foncier'],['autres','Autres impôts']]]
+  ]){
+   const id=key+'-'+suffix;
+   estateCategories.push({id,activity,label:category,rule,sense:'out',...(frequency?{frequency}:{}),
+    subcategories:subs.map(([sub,label],order)=>({id:id+'-'+sub,label,sense:'out',active:true,order}))});
+  }
+ }
+ const categories=[...REC_V1_SEEDS.categories,...maisonCategories,...estateCategories].filter(c=>
   [...state.activityList,...activities].some(a=>a.id===c.activity) && !state.categories.some(x=>x.id===c.id ||
   x.activity===c.activity && x.label.toLowerCase()===c.label.toLowerCase()));
  return {records,categories,activities,sites:maison?[]:[{nom:'Maison',actif:true}],
@@ -872,13 +921,13 @@ function _recV1Loans_(transactions){
  for(const t of transactions){
   if(['loanGranted','borrowing'].includes(t.type))loans.set(t.requestId,{
    id:t.requestId,type:t.type,person:t.person,currency:t.currency,date:t.operationDate,
-   initialCents:t.cents,remainingCents:t.cents,repayments:[]
+   initialCents:t.cents,remainingCents:t.cents,repayments:[],dueDate:t.dueDate,performedBy:t.performedBy,recordedBy:t.recordedBy,createdAt:t.createdAt
   });
   if(t.loanId){
    const loan=loans.get(t.loanId);
    _recV1Assert_(loan,'INVALID_LOAN');
    loan.remainingCents-=t.cents;
-   loan.repayments.push({id:t.requestId,date:t.operationDate,cents:t.cents,description:t.description});
+   loan.repayments.push({id:t.requestId,date:t.operationDate,cents:t.cents,description:t.description,performedBy:t.performedBy,recordedBy:t.recordedBy,createdAt:t.createdAt});
   }
  }
  return [...loans.values()];
@@ -890,7 +939,7 @@ function _recV1Account_(state,id,date){
 }
 const linkedType=type=>['withdrawal','deposit','transfer','exchange'].includes(type);
 function _recV1Treasury_(draft,state){
- _object_(draft,['type','direction','operationDate','amount','accountId','destinationId','destinationAmount','fee','description','loanId','person']);
+ _object_(draft,['type','direction','operationDate','amount','accountId','destinationId','destinationAmount','fee','description','loanId','person','counterparty','dueDate','performedBy']);
  const {type,direction}=draft;
  _recV1Assert_(Object.hasOwn(REC_TREASURY_TYPES,type) && REC_TREASURY_TYPES[type]===direction);
  const operationDate=_recV1Date_(draft.operationDate), cents=_recV1Money_(draft.amount);
@@ -898,9 +947,17 @@ function _recV1Treasury_(draft,state){
  const currency=account.currency;
  const description=draft.description?_recV1Text_(draft.description,300):'';
  const tx={environment:'REC',testOnly:true,direction,type,activity:'treasury',category:type,amount:cents/100,cents,currency,operationDate,
-  financialClass:linkedType(type)?'transfer':'principal',
+  financialClass:linkedType(type)?'transfer':type==='bankIn'?'revenue':type==='bankOut'?'expense':'principal',
   description,siteId:null,movements:[]};
- if(linkedType(type)){
+ const external=type==='bankIn' || type==='bankOut';
+ _recV1Assert_(external || draft.counterparty===undefined);
+ _recV1Assert_(['loanGranted','borrowing'].includes(type) || draft.dueDate===undefined);
+ if(external){
+  _recV1Assert_(account.type==='bank','INVALID_ACCOUNT');
+  _recV1Assert_(['person','loanId','destinationId','destinationAmount','fee'].every(k=>draft[k]===undefined));
+  tx.counterparty=_recV1Text_(draft.counterparty);
+  tx.movements=[{accountId:account.id,cents:direction==='in'?cents:-cents}];
+ }else if(linkedType(type)){
   _recV1Assert_(!draft.person && !draft.loanId);
   const destination=_recV1Account_(state,draft.destinationId,operationDate);
   _recV1Assert_(destination.id!==account.id && (type==='exchange'?currency!==destination.currency:currency===destination.currency));
@@ -924,16 +981,36 @@ function _recV1Treasury_(draft,state){
   }else{
    _recV1Assert_(!draft.loanId);
    tx.person=_recV1Text_(draft.person);
+   if(draft.dueDate!==undefined){
+    const dueDate=_recV1Date_(draft.dueDate);
+    _recV1Assert_(dueDate>=operationDate,'INVALID_LOAN');
+    tx.dueDate=dueDate;
+   }
   }
  }
  return tx;
 }
+const _recEstatePeriodic_=category=>/^(maison|azzouni|haddam)-(charges|impots)$/.test(category.id);
+const _recMaintenanceCategory_=category=>/^(maison|azzouni|haddam)-maintenance$/.test(category.id);
 function _recV1Enrich_(transaction,draft,state,ref,category,accountRequired){
- const {accountId,beneficiary,reason,chargeYear,chargePeriod,meterId,meterLabel,propertyId,contractorId}=draft;
+ const {accountId,beneficiary,reason,chargeYear,chargePeriod,chargeFrequency,meterId,meterLabel,propertyId,contractorId}=draft;
  const rule=category.rule;
  _recV1Assert_(rule==='gift' || !beneficiary && !reason);
  _recV1Assert_(rule==='work' || !contractorId);
- _recV1Assert_(rule==='periodic' || [chargeYear,chargePeriod,meterId,meterLabel,propertyId].every(v=>v===undefined));
+ const estateMaintenance=_recMaintenanceCategory_(category);
+ _recV1Assert_(rule==='periodic' || [chargeYear,chargePeriod,chargeFrequency,meterId,meterLabel].every(v=>v===undefined));
+ _recV1Assert_(rule==='periodic' || estateMaintenance || propertyId===undefined);
+ const property=propertyId && ref.logements.find(l=>l.id===propertyId && ReferentielV2.siteOf(l)===transaction.siteId);
+ _recV1Assert_(!propertyId || property,'INVALID_REFERENCE');
+ if(estateMaintenance){
+  const suffix=transaction.subcategoryId?.slice(category.id.length+1);
+  if(suffix==='appartements' || suffix==='locaux'){
+   const correctType=property && (suffix==='locaux'?property.type==='Local':/^F[0-9]+$/.test(property.type));
+   _recV1Assert_(property?.actif && correctType,'INVALID_REFERENCE');
+  }else if(suffix==='communs')_recV1Assert_(!propertyId,'INVALID_REFERENCE');
+  else _recV1Assert_(transaction.description);
+ }
+ if(property)Object.assign(transaction,{bienId:property.id,unit:property.numero});
  if(accountRequired || accountId || rule && rule!=='ordinary'){
   const account=_recV1Account_(state,accountId,transaction.operationDate);
   const cents=_recV1Money_(transaction.amount);
@@ -951,18 +1028,20 @@ function _recV1Enrich_(transaction,draft,state,ref,category,accountRequired){
   Object.assign(transaction,{contractorId,contractorLabel:contractor.label});
  }
  if(rule!=='periodic')return transaction;
- const frequency=category.subcategories.find(s=>s.id===transaction.subcategoryId)?.frequency ?? category.frequency;
+ const estatePeriodic=_recEstatePeriodic_(category);
+ _recV1Assert_(chargeFrequency===undefined || estatePeriodic && ['monthly','quarterly','annual'].includes(chargeFrequency));
+ const frequency=chargeFrequency ?? category.subcategories.find(s=>s.id===transaction.subcategoryId)?.frequency ?? category.frequency;
  const count=REC_PERIODS[frequency];
  _recV1Assert_(transaction.direction==='out' && ref.sites.some(s=>s.id===transaction.siteId && s.actif) &&
   Number.isInteger(chargeYear) && chargeYear>=1900 && chargeYear<=9999 &&
   Number.isInteger(chargePeriod) && (count?chargePeriod>=1 && chargePeriod<=count:chargePeriod===0));
  const meter=state.records.get(meterId);
- _recV1Assert_(!meterId || meter?.kind==='meter' && meter.active && meter.siteId===transaction.siteId && meter.categoryId===category.id);
- const reference=meterId?meter.label:category.id==='property-taxes' && !meterLabel?'':_recV1Text_(meterLabel);
- const property=ref.logements.find(l=>l.id===propertyId && ReferentielV2.siteOf(l)===transaction.siteId);
- _recV1Assert_(!propertyId || property,'INVALID_REFERENCE');
- return Object.assign(transaction,{frequency,chargeYear,chargePeriod,meterId:meterId || null,meterLabel:reference,
-  ...(property?{bienId:property.id,unit:property.numero}:{})});
+ const historicalMeterCategory=estatePeriodic && (category.id.endsWith('-impots')?'property-taxes':
+  ['sonelgaz','opeor'].find(kind=>transaction.subcategoryId===category.id+'-'+kind));
+ _recV1Assert_(!meterId || meter?.kind==='meter' && meter.active && meter.siteId===transaction.siteId &&
+  (meter.categoryId===category.id || meter.categoryId===historicalMeterCategory));
+ const reference=meterId?meter.label:(estatePeriodic || category.id==='property-taxes') && !meterLabel?'':_recV1Text_(meterLabel);
+ return Object.assign(transaction,{frequency,chargeYear,chargePeriod,meterId:meterId || null,meterLabel:reference});
 }
 function _recV2RentalCycles_(transactions){
  const periods=new Map();
@@ -1010,15 +1089,20 @@ function _recV1TreasuryView_(state,scope,filters={}){
  const history=[];
  const accountIds=new Set(accounts.filter(a=>(!filters.currency || a.currency===filters.currency) &&
   (!filters.ownerId || a.ownerId===filters.ownerId) && (!filters.accountId || a.id===filters.accountId)).map(a=>a.id));
+ const cashByRevision=new Map(scope==='bank'?state.cashEvents.map(e=>[e.revision,e]):[]);
  if(scope==='bank')for(const posting of state.postings){
   const operation=state.operations.get(posting.operationId);
   const t=operation?.original;
   const corrective=operation && operation.history[0].revision!==posting.revision;
+  const event=corrective?operation.history.find(e=>e.revision===posting.revision):
+   posting.regularization?cashByRevision.get(posting.revision):null;
   for(const movement of posting.movements){
    if(!accountIds.has(movement.accountId))continue;
    history.push({...movement,id:posting.operationId,date:posting.date,
-    type:posting.regularization?'Régularisation de caisse':corrective?'Correction ou annulation':t.type || t.categoryLabel || t.category,
-    description:corrective?operation.history.find(e=>e.revision===posting.revision)?.reason:t?.description,
+    type:posting.regularization?'Régularisation de caisse':corrective?'Correction ou annulation':t?.type || t?.categoryLabel || t?.category,
+    description:corrective?event?.reason:posting.regularization?event?.comment:t?.description,
+    counterparty:!corrective?t?.counterparty:undefined,performedBy:event?event.performedBy:t?.performedBy,
+    recordedBy:event?.actor ?? t?.recordedBy,createdAt:event?.createdAt ?? t?.createdAt,
     rate:!corrective?t?.rate:undefined,feeCents:!corrective && movement.cents<0?t?.feeCents:undefined,
     destinationCurrency:t?.destinationCurrency,currency:t?.currency});
   }
@@ -1054,7 +1138,7 @@ function _recV2Cash_(state){
   const closure=closings.get(account.id);
   const opening=account.opening?.date<=today?account.opening:null;
   return [account.id,{accountId:account.id,currency:account.currency,start:closure?.closingBase ?? opening?.cents ?? 0,
-   openingComplete:!!closure || !!opening,canInitialize:!closure && !account.opening,in:0,out:0,regularizations:0,
+   openingComplete:!!closure || !!opening,canInitialize:!closure && !account.opening,latestOpeningDate:null,in:0,out:0,regularizations:0,
    frontier:closure?.frontier ?? 0,closure}];
  }));
  for(const event of state.cashEvents){
@@ -1062,10 +1146,11 @@ function _recV2Cash_(state){
   if(event.action==='draft')drafts.set(event.accountId,event);
  }
  for(const posting of state.postings){
-  if(posting.date>today)continue;
   for(const movement of posting.movements){
    const cycle=cash.get(movement.accountId);
    if(!cycle)continue;
+   if(!cycle.latestOpeningDate || posting.date<cycle.latestOpeningDate)cycle.latestOpeningDate=posting.date;
+   if(posting.date>today)continue;
    cycle.lastMovement=Math.max(cycle.lastMovement ?? 0,posting.revision);
    if(cycle.closure && posting.revision<=cycle.frontier && posting.date<=cycle.closure.date)continue;
    if(posting.regularization)cycle.regularizations+=movement.cents;
@@ -1096,9 +1181,10 @@ function _recV2FinanceCommand_(body,state,context){
   return _recFinanceAppend_(body,state,event,context);
  }
  _recV1Assert_(body.expectedRevision===state.revision,'STALE_REVISION');
- const eventId=Utilities.getUuid(), meta={eventId,input,expectedRevision:state.revision};
+ const performedBy=_recPerformer_(c.performedBy);
+ const eventId=Utilities.getUuid(), meta={eventId,input,expectedRevision:state.revision,performedBy};
  if(c.action==='initialize'){
-  _object_(c,['action','accountId','amount','date','confirmed']);
+  _object_(c,['action','accountId','amount','date','confirmed','performedBy']);
   const account=state.records.get(c.accountId);
   _recV1Assert_(account?.type==='cash' && account.active && !account.opening &&
    !state.cashEvents.some(e=>e.accountId===c.accountId && e.action==='close'),'ACCOUNT_LOCKED');
@@ -1115,10 +1201,10 @@ function _recV2FinanceCommand_(body,state,context){
  return _recFinanceAppend_(body,state,{...event,...meta},context);
 }
 function _recV2CashCommand_(state,c,eventId){
- _object_(c,['action','accountId','amount','comment','decision','theoretical','countId','confirmed']);
+ _object_(c,['action','accountId','amount','comment','decision','theoretical','countId','confirmed','performedBy']);
  const cycle=_recV2Cash_(state).find(x=>x.accountId===c.accountId);
  _recV1Assert_(cycle && state.records.get(c.accountId)?.active && cycle.openingComplete,'INVALID_COUNT');
- const date=_v2Today_(), base={action:c.action,accountId:c.accountId,currency:cycle.currency,date};
+ const date=_v2Today_(), base={action:c.action,accountId:c.accountId,currency:cycle.currency,date,performedBy:_recPerformer_(c.performedBy)};
  if(c.action==='close'){
   _recV1Assert_(c.confirmed===true,'COUNT_CONFIRMATION_REQUIRED');
   const count=cycle.count;
@@ -1137,7 +1223,7 @@ function _recV2CashCommand_(state,c,eventId){
  const comment=typeof c.comment==='string' && c.comment.trim()?_recV1Text_(c.comment,300):'';
  const data={...base,real,theoretical:cycle.theoretical,difference,comment,
   previousReal:review?cycle.draft.previousReal ?? null:priorCount?.real ?? null,
-  ...(review?{countId:c.countId,countedAt:cycle.draft.createdAt,countedBy:cycle.draft.actor}:{})};
+  ...(review?{countId:c.countId,countedAt:cycle.draft.createdAt,countedBy:cycle.draft.actor,countedPerformedBy:cycle.draft.performedBy}:{})};
  if(c.action==='draft'){
   _recV1Assert_(!c.decision && !c.comment,'INVALID_COUNT');
   return difference===0?{...data,action:'validate',decision:'balanced',confirmed:true}:{...data,confirmed:true};
@@ -1155,7 +1241,7 @@ function _recV2Operation_(state,id){
  return {ok:true,environment:'REC',testOnly:true,revision:state.revision,...operation};
 }
 function _recV2Change_(state,c){
- _object_(c,['action','operationId','reason','amount','operationDate','destinationAmount','accountId','destinationId','description','categoryId','subcategoryId']);
+ _object_(c,['action','operationId','reason','amount','operationDate','destinationAmount','accountId','destinationId','description','categoryId','subcategoryId','performedBy']);
  const operation=state.operations.get(c.operationId);
  _recV1Assert_(operation,'INVALID_REFERENCE');
  const before=operation.effective, reason=_recV1Text_(c.reason,300);
@@ -1176,6 +1262,9 @@ function _recV2Change_(state,c){
    (!activity.siteId || activity.siteId===before.siteId) && (!activity.siteRequired || before.siteId),'INVALID_CHANGE');
   const sub=category.subcategories.find(x=>typeof x==='string'?x===c.subcategoryId:x.id===c.subcategoryId && x.active && permits(x.sense));
   _recV1Assert_(category.subcategories.length?sub:!c.subcategoryId,'INVALID_CHANGE');
+  if(_recMaintenanceCategory_(category) || source && _recMaintenanceCategory_(source)){
+   _recV1Assert_(category.id===source?.id && sub?.id===before.subcategoryId,'INVALID_CHANGE');
+  }
   data.after={...before,activity:activity.id,activityLabel:activity.label,category:category.id,categoryLabel:category.label,
    subcategory:sub?.label ?? sub ?? '',subcategoryId:sub?.id ?? null};
   return data;
@@ -1200,11 +1289,14 @@ function _recV2Change_(state,c){
   _recV1Assert_(!linked || account.id!==destination.id,'INVALID_ACCOUNT');
   _recV1Assert_(before.type!=='withdrawal' || account.type==='bank' && destination.type==='cash','INVALID_ACCOUNT');
   _recV1Assert_(before.type!=='deposit' || account.type==='cash' && destination.type==='bank','INVALID_ACCOUNT');
-  _recV1Assert_(before.activity!=='bank-costs' || account?.type==='bank','INVALID_ACCOUNT');
+  _recV1Assert_(!(before.activity==='bank-costs' || ['bankIn','bankOut'].includes(before.type)) || account?.type==='bank','INVALID_ACCOUNT');
+  _recV1Assert_(!before.dueDate || before.dueDate>=operationDate,'INVALID_LOAN');
   const description=c.description===undefined?before.description:c.description===''?'':_recV1Text_(c.description,300);
   const rule=state.categories.find(item=>item.id===before.category)?.rule;
   _recV1Assert_(c.description===undefined || description ||
-   !['misc','work','maintenance'].includes(rule) && !['travaux','entretien','maintenance','divers'].includes(before.category),'INVALID_CHANGE');
+   (_recMaintenanceCategory_({id:before.category})?
+    ['appartements','locaux','communs'].some(s=>before.subcategoryId===before.category+'-'+s):
+    !['misc','work','maintenance'].includes(rule) && !['travaux','entretien','maintenance','divers'].includes(before.category)),'INVALID_CHANGE');
   _recV1Assert_(amount!==before.amount || operationDate!==before.operationDate || description!==before.description ||
    JSON.stringify(movements)!==JSON.stringify(before.movements ?? []),'INVALID_CHANGE');
   // Pour un loyer, le bail reste lié à la période enregistrée.
@@ -1337,10 +1429,13 @@ function _recV2Export_(state,body){
   rows.push({...event,kind:event.action});
   if(event.regulation)rows.push({kind:'regularization',eventId:event.regulation.id,requestId:event.requestId,
    countId:event.eventId,accountId:event.accountId,operationDate:event.date,createdAt:event.createdAt,
-   actor:event.actor,currency:event.currency,reason:event.comment,revision:event.revision,
+   actor:event.actor,performedBy:event.performedBy,currency:event.currency,reason:event.comment,revision:event.revision,
    amount:event.regulation.cents/100,movements:[{accountId:event.accountId,cents:event.regulation.cents}]});
  }
- if(history)rows.sort((a,b)=>a.revision-b.revision);
+ if(history){
+  rows.push(...state.openingEvents);
+  rows.sort((a,b)=>a.revision-b.revision);
+ }
  return {ok:true,environment:'REC',revision:state.revision,rows:rows.slice(offset,offset+100),
   nextOffset:offset+100<rows.length?offset+100:null};
 }
